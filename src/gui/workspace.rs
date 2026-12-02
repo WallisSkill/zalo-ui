@@ -238,11 +238,8 @@ impl ZaloGuiApp {
         Some(hk)
     }
 
+    /// Labels are non-selectable so clicks reach the row or card under them (#218); re-applied per frame since theme switches reset style.
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
-        // Selectable labels sense click+drag, so egui hands a click on any label to the label
-        // instead of the clickable row/card painted under it: rows only reacted when clicked
-        // on blank space (#218). Message text re-enables selection locally in
-        // `render_chat_markdown_block_opts`. Checked per frame because theme switches reset style.
         if ctx.style().interaction.selectable_labels {
             ctx.style_mut(|s| s.interaction.selectable_labels = false);
         }
@@ -8289,8 +8286,7 @@ impl ZaloGuiApp {
                         super::messages::mark_clipboard_attachment_pasted();
                     }
                     if pasted_attachment || super::messages::clipboard_attachment_paste_recent() {
-                        // Swallow the text Paste event (also the echo one a frame later, #220)
-                        // so the composer does not also receive a file path.
+                        // Swallow the Paste event (and its echo a frame later, #220) so no file path is typed.
                         ctx.input_mut(|i| {
                             i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
                         });

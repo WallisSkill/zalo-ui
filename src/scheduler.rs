@@ -60,6 +60,7 @@ fn open_scheduler_db(db_path: &str) -> Result<Connection> {
     Ok(conn)
 }
 
+/// The `sending` timestamp column (#234) is detected instead of bumping the `user_version` shared with `store.rs`.
 pub fn init_scheduler_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS scheduled_messages (
@@ -76,9 +77,6 @@ pub fn init_scheduler_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_sched_status_deliver
             ON scheduled_messages(status, deliver_at);",
     )?;
-    // Additive, idempotent column (#234): when a row entered `'sending'`. The table
-    // lives in the account history DB whose `user_version` belongs to `store.rs`,
-    // so detect the column instead of bumping the shared schema version.
     let has_sending_col = conn
         .prepare("SELECT 1 FROM pragma_table_info('scheduled_messages') WHERE name = 'sending_started_at'")?
         .exists([])?;
@@ -444,13 +442,11 @@ pub fn cancel_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
 }
 
 /// Atomically claim all scheduled messages whose `deliver_at <= now_ts` and `status = 'pending'`.
+/// Rows abandoned in `'sending'` become failed, never pending: the message may already have reached Zalo.
 pub fn claim_due_scheduled_messages(db_path: &str, now_ts: i64) -> Result<Vec<ScheduledMessage>> {
     let conn = open_scheduler_db(db_path)?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let res = (|| -> Result<Vec<ScheduledMessage>> {
-        // Rows abandoned in `'sending'` (lost marker write, crash) surface as failed
-        // instead of staying invisible forever. Never flipped back to pending: the
-        // message may already have reached Zalo, so the user decides on a resend.
         conn.execute(
             "UPDATE scheduled_messages SET status = 'failed', error_msg = ?1
              WHERE status = 'sending' AND sending_started_at <= ?2",

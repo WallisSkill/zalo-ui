@@ -1066,7 +1066,6 @@ fn phone_sync_completion_message(
     };
     let phone_note = match phone_error {
         Some(err) => format!("Không đồng bộ được từ điện thoại: {err}"),
-        // Phone history arrives asynchronously (V2 batches / V1 backup) after this report.
         None => "Đã gửi yêu cầu tới điện thoại; tin nhắn sẽ được nhập khi điện thoại gửi dữ liệu về.".to_string(),
     };
     let warning_note = warnings
@@ -2999,6 +2998,7 @@ pub(super) fn format_call_camera_label<'a>(
     }
 }
 
+/// A command that cannot be sent never marks `key` as loading, so it cannot stay pinned there (#217).
 fn enqueue_fetch_cmd(
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
@@ -3010,7 +3010,6 @@ fn enqueue_fetch_cmd(
     {
         return;
     }
-    // An unsent command would pin `key` in `loading_stickers` forever (#217).
     let sent = WORKER_TX.get().is_some_and(|tx| tx.send(cmd).is_ok());
     if sent {
         INFLIGHT_FETCH_STARTED.with(|cell| {
@@ -3046,7 +3045,6 @@ pub fn take_stale_inflight_fetches(
         .iter()
         .filter(|(k, &t0)| {
             now.saturating_duration_since(t0) >= stale_after
-                // A failure recorded after the start means the worker already answered.
                 && failures.get(k.as_str()).is_none_or(|&(_, last)| last < t0)
         })
         .map(|(k, _)| k.clone())
@@ -5300,7 +5298,6 @@ impl ZaloGuiApp {
                 GuiEvent::StickerImageReady { key, image } => {
                     self.failed_stickers.remove(&key);
                     if is_call_texture_key(&key) {
-                        // Frees the media thread's in-flight slot for this key (bounded video queue, #206).
                         crate::media::ack_call_video_frame(&key);
                         self.upload_decoded_texture(ctx, key, image);
                     } else {

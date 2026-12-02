@@ -1920,6 +1920,7 @@ pub(super) fn render_chat_markdown_block(
 
 /// Bản có toggle: `enabled=false` → plaintext nguyên văn (không parse gì);
 /// `zalo_bold` điều khiển `*đậm*` kiểu Zalo (xem consume_zalo_bold).
+/// Labels are non-selectable app-wide so they cannot steal clicks from rows (#218); message text re-enables selection here.
 pub(super) fn render_chat_markdown_block_opts(
     ui: &mut egui::Ui,
     raw: &str,
@@ -1928,8 +1929,6 @@ pub(super) fn render_chat_markdown_block_opts(
     enabled: bool,
     zalo_bold: bool,
 ) -> Option<String> {
-    // Labels are non-selectable app-wide so they cannot steal clicks from the row or card
-    // under them (#218); message text is the one place users select and copy.
     let prev_selectable = ui.style().interaction.selectable_labels;
     ui.style_mut().interaction.selectable_labels = true;
     let out = render_chat_markdown_block_inner(ui, raw, text_col, pal, enabled, zalo_bold);
@@ -2380,8 +2379,7 @@ pub(super) fn render_message_body(
             } else {
                 let exhausted = crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
                 let retrying = !exhausted && failed_stickers.contains_key(&key);
-                // Size from a texture we already decoded once (then LRU-evicted) keeps the
-                // placeholder at the final size, so scrolling back does not jump (#206).
+                // A previously decoded size keeps the placeholder stable when scrolling back (#206).
                 let disp = media_source_size(msg, photo_size_hint(&key))
                     .map(|src| photo_display_size(src, max_text_width))
                     .unwrap_or_else(|| Vec2::new(photo_placeholder_width(max_text_width), 150.0));

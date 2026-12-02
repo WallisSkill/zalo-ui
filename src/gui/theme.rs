@@ -74,7 +74,6 @@ impl ThemePalette {
     }
 
     pub(super) fn dark() -> Self {
-        // WiS dark: near-black neutral surfaces, white accent, gold highlights (matches WiSTV).
         Self {
             is_dark: true,
             bg_app: Color32::from_rgb(17, 17, 19),           // #111113
@@ -110,7 +109,6 @@ impl ThemePalette {
     }
 
     pub(super) fn light() -> Self {
-        // WiS light: soft neutral grays, near-black accent, dark-gold highlights.
         Self {
             is_dark: false,
             bg_app: Color32::from_rgb(245, 245, 247),        // #F5F5F7

@@ -345,11 +345,9 @@ pub fn notify_running_confirmed(
     /// Standard `SYNCHRONIZE` access right (lives behind an extra windows-sys feature).
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
-    // Open the ack event first so its signal cannot be missed. Older builds have none.
     let ack = open_named_event(dir, "ack", SYNCHRONIZE).ok();
     if let Some(ack) = ack {
-        // Drain an ack left signalled by an earlier launch (auto-reset: a zero wait consumes it).
-        // SAFETY: `ack` was just opened with SYNCHRONIZE.
+        // SAFETY: `ack` was just opened with SYNCHRONIZE; a zero wait drains a stale signal.
         unsafe { WaitForSingleObject(ack, 0) };
     }
     let sent = notify_running(dir);
@@ -436,7 +434,6 @@ fn serve_events(event: usize, ack: usize, on_show: impl Fn()) {
         }
         on_show();
         if ack != 0 {
-            // A live UI loop clears the flag within a frame or two; a hung one never does.
             let deadline = std::time::Instant::now() + ACK_CONSUME_WAIT;
             while SHOW_REQUESTED.load(Ordering::Acquire) && std::time::Instant::now() < deadline
             {

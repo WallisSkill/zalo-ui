@@ -516,39 +516,87 @@ async fn start_sync_v2_session(s: &Session, partitions: &[String]) -> V2Start {
     }
 }
 
+/// How long a "no name found" lookup is trusted before asking the server again.
+const SENDER_NAME_NEGATIVE_TTL_SECS: i64 = 7 * 24 * 3600;
+
+/// Load remembered `global_id -> uid` mappings into the in-memory partition map so senders
+/// of newly imported messages resolve without any request.
+pub(crate) fn preload_global_id_map(uin: &str) {
+    let db_path = crate::store::db_path_for_account(uin);
+    if let Ok(store) = crate::store::MessageStore::open(&db_path) {
+        if let Ok(pairs) = store.load_global_id_map() {
+            let entries: Vec<(String, String, bool)> =
+                pairs.into_iter().map(|(g, u)| (g, u, false)).collect();
+            record_sync_v2_partition_map(&entries);
+        }
+    }
+}
+
 /// Resolve Sync V2 noised sender ids to real uids (`/api/gid/decrypt`, falling back to the
 /// current group members) and fill missing sender names (`/api/social/group/members`), for
-/// rows stored by this and earlier syncs. Remembers the mapping for later imports.
-/// Returns rows updated.
+/// rows stored by this and earlier syncs. Results are cached in the account DB so later runs
+/// only ask the server about ids/uids never seen before. Returns rows updated.
 pub(crate) async fn resolve_noised_group_senders(s: &Session, uin: &str) -> Result<usize> {
     let db_path = crate::store::db_path_for_account(uin);
-    let (noised, groups) = {
+    let now = crate::login::unix_now() as i64;
+    let (noised, groups, known_map, cached_names, unnamed) = {
         let store = crate::store::MessageStore::open(&db_path)?;
         let groups: Vec<String> = store
             .noised_sender_threads()?
             .into_iter()
             .filter(|t| t.bytes().all(|b| b.is_ascii_digit()))
             .collect();
-        (store.noised_sender_ids()?, groups)
+        (
+            store.noised_sender_ids()?,
+            groups,
+            store.load_global_id_map()?,
+            store.cached_sender_names(now - SENDER_NAME_NEGATIVE_TTL_SECS)?,
+            store.unnamed_sender_ids()?,
+        )
     };
+    let known: std::collections::HashMap<String, String> = known_map.into_iter().collect();
+    let mut names: std::collections::HashMap<String, String> = cached_names
+        .iter()
+        .filter(|(_, n)| !n.is_empty())
+        .cloned()
+        .collect();
+    let checked: std::collections::HashSet<String> =
+        cached_names.into_iter().map(|(u, _)| u).collect();
     let mut changed = 0usize;
+
     if !noised.is_empty() {
-        let mut uid_of: std::collections::HashMap<String, String> =
-            chat::decrypt_global_ids(s, &noised).await;
-        let mut names: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        if uid_of.len() < noised.len() && !groups.is_empty() {
-            for (gid, (uid, name)) in chat::resolve_group_member_global_ids(s, &groups).await {
-                if !name.is_empty() {
-                    names.insert(uid.clone(), name);
+        let mut uid_of: std::collections::HashMap<String, String> = noised
+            .iter()
+            .filter_map(|g| known.get(g).map(|u| (g.clone(), u.clone())))
+            .collect();
+        let unknown: Vec<String> = noised
+            .iter()
+            .filter(|g| !uid_of.contains_key(*g))
+            .cloned()
+            .collect();
+        let mut fresh: Vec<(String, String)> = Vec::new();
+        if !unknown.is_empty() {
+            let decrypted = chat::decrypt_global_ids(s, &unknown).await;
+            fresh.extend(decrypted.iter().map(|(g, u)| (g.clone(), u.clone())));
+            uid_of.extend(decrypted);
+            let still_unknown = unknown.iter().filter(|g| !uid_of.contains_key(*g)).count();
+            if still_unknown > 0 && !groups.is_empty() {
+                for (gid, (uid, name)) in chat::resolve_group_member_global_ids(s, &groups).await {
+                    if !name.is_empty() {
+                        names.insert(uid.clone(), name);
+                    }
+                    if !uid_of.contains_key(&gid) {
+                        fresh.push((gid.clone(), uid.clone()));
+                        uid_of.insert(gid, uid);
+                    }
                 }
-                uid_of.entry(gid).or_insert(uid);
             }
         }
         crate::logger::log_sync(&format!(
-            "người gửi mã hoá: {} id, giải mã được {}",
+            "người gửi mã hoá: {} id ({} đã nhớ), giải mã mới {}",
             noised.len(),
-            uid_of.len()
+            noised.len() - unknown.len(),
+            fresh.len()
         ));
         if !uid_of.is_empty() {
             let entries: Vec<(String, String, bool)> = uid_of
@@ -565,29 +613,60 @@ pub(crate) async fn resolve_noised_group_senders(s: &Session, uin: &str) -> Resu
                 .collect();
             let db = db_path.clone();
             changed += tokio::task::spawn_blocking(move || -> Result<usize> {
-                crate::store::MessageStore::open(&db)?.remap_sender_ids(&map)
+                let mut store = crate::store::MessageStore::open(&db)?;
+                if !fresh.is_empty() {
+                    store.save_global_id_map(&fresh)?;
+                }
+                store.remap_sender_ids(&map)
             })
             .await??;
         }
     }
 
-    // Names for every incoming sender still shown as a bare uid.
-    let unnamed = crate::store::MessageStore::open(&db_path)?.unnamed_sender_ids()?;
+    let unnamed = if noised.is_empty() {
+        unnamed
+    } else {
+        crate::store::MessageStore::open(&db_path)?.unnamed_sender_ids()?
+    };
     if !unnamed.is_empty() {
-        let names = chat::lookup_display_names(s, &unnamed).await;
+        let to_ask: Vec<String> = unnamed
+            .iter()
+            .filter(|u| !checked.contains(*u))
+            .cloned()
+            .collect();
+        let found = if to_ask.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            chat::lookup_display_names(s, &to_ask).await
+        };
         crate::logger::log_sync(&format!(
-            "tên người gửi: {} uid chưa có tên, tra được {}",
+            "tên người gửi: {} uid chưa có tên, hỏi máy chủ {}, tra được {}",
             unnamed.len(),
-            names.len()
+            to_ask.len(),
+            found.len()
         ));
-        if !names.is_empty() {
-            let pairs: Vec<(String, String)> = names.into_iter().collect();
-            let db = db_path.clone();
-            changed += tokio::task::spawn_blocking(move || -> Result<usize> {
-                crate::store::MessageStore::open(&db)?.fill_sender_names(&pairs)
-            })
-            .await??;
-        }
+        let record: Vec<(String, String)> = to_ask
+            .iter()
+            .map(|u| (u.clone(), found.get(u).cloned().unwrap_or_default()))
+            .collect();
+        names.extend(found);
+        let pairs: Vec<(String, String)> = unnamed
+            .iter()
+            .filter_map(|u| names.get(u).map(|n| (u.clone(), n.clone())))
+            .collect();
+        let db = db_path.clone();
+        changed += tokio::task::spawn_blocking(move || -> Result<usize> {
+            let mut store = crate::store::MessageStore::open(&db)?;
+            if !record.is_empty() {
+                store.save_sender_names(&record, now)?;
+            }
+            if pairs.is_empty() {
+                Ok(0)
+            } else {
+                store.fill_sender_names(&pairs)
+            }
+        })
+        .await??;
     }
     Ok(changed)
 }
@@ -618,6 +697,9 @@ fn compose_phone_sync_error(
 ///
 /// # Errors
 /// Returns an error when there is no active login or required local persistence fails.
+/// iOS uses Sync V2 (`cmd 590`), Android only Sync V1 (`cmd 12000` -> `.db.crypt`). V2 is sent first alone (two sessions collide on iOS); after a timeout it is released with `cmd 591` and V1 is tried.
+/// Sessions left open by earlier attempts are closed sequentially first, so old `syncId`s stop pushing batches (#202/#236).
+/// Any new batch or status change extends the idle timeout, so a large transfer is not aborted mid-way.
 pub(crate) async fn sync_phone_messages_with_report<F>(
     s: &Session,
     poll_state: &tokio::sync::Mutex<chat::PollState>,
@@ -647,11 +729,6 @@ where
         reset_sync_v2_imported_count();
 
         // Phase 1 — Dual Sync (iOS V2 -> Android V1 fallback):
-        // iOS uses Sync V2 (`cmd 590` `transfer_sync2`); Android only supports Sync V1
-        // (`cmd 12000` `pull_mobile_msg` -> `transfer_msg`/`syncmsgmb` -> `.db.crypt`).
-        // Send `cmd 590` first without V1 (two sessions would collide on iOS). Once the
-        // server acked it, give the user time to open Zalo on the phone before giving up on
-        // V2 with `cmd 591` (OutDated) and falling back to V1.
         let temp_key = mobile_temp_key_for(&uin);
         let temp_key_missing = temp_key.is_empty();
         log_temp_key_presence("đồng bộ điện thoại", temp_key.len());
@@ -659,8 +736,6 @@ where
             on_progress(0.06, format!("⚠️ {MISSING_TEMP_KEY_HINT} Vẫn thử gửi yêu cầu…"));
         }
 
-        // Close sessions earlier attempts left open, sequentially, so the phone stops
-        // pushing batches for old `syncId`s ahead of the new session (#202/#236).
         let leftovers_acked = dispose_leftover_sync_v2_sessions(&uin).await;
         if leftovers_acked > 0 {
             crate::logger::log_sync(&format!("đã đóng {leftovers_acked} phiên Sync V2 cũ"));
@@ -670,6 +745,7 @@ where
             0.10,
             "📲 Đang gửi yêu cầu đồng bộ tới Zalo trên điện thoại (hãy mở Zalo trên điện thoại và bấm 'Đồng bộ ngay')…".to_string(),
         );
+        preload_global_id_map(&uin);
         let partitions = chat::resolve_thread_partitions(s, threads).await;
         crate::logger::log_sync(&format!("Tìm được {} partitions cho sync", partitions.len()));
         let v2_chunks = sync_v2_partition_chunks(&partitions);
@@ -693,8 +769,6 @@ where
                 v2_acked = acked;
             }
             V2Start::LocalError(e) => {
-                // A local failure says nothing about the phone; go straight to V1 (Android
-                // needs no WASM) but keep the reason and its remediation for the final report.
                 on_progress(
                     0.12,
                     format!("⚠️ Không mở được đồng bộ V2 (dùng cho iPhone) trên máy này: {e} — đang thử đồng bộ V1 (Android)…"),
@@ -804,7 +878,6 @@ where
         }
 
         let v1_active = v1_request.is_some();
-        // Wait for the user to confirm on the phone. Nothing is re-sent meanwhile.
         let confirm_window = if v2_sync_id.is_some() || v1_active {
             PHONE_CONFIRM_WAIT
         } else {
@@ -881,13 +954,10 @@ where
         }
 
         if confirmed {
-            // Confirmed: only wait for batches / BackupReady, never re-send the request.
             on_progress(0.50, "📲 Đã xác nhận — chờ điện thoại nén & gửi gói tin…".to_string());
             let transfer_start = std::time::Instant::now();
             let hard_deadline = transfer_start + PHONE_TRANSFER_MAX;
             let mut finish_deadline = transfer_start + PHONE_TRANSFER_IDLE_TIMEOUT;
-            // Any new batch or status change counts as progress and extends the idle timeout,
-            // so a large transfer is not aborted with `cmd 591` while still arriving.
             let mut last_activity = (sync_v2_imported_count(), last_mobile_sync_status());
             let mut last_activity_at = std::time::Instant::now();
             let mut v2_meta_retry_used = false;
@@ -911,9 +981,7 @@ where
                         .as_deref()
                         .is_none_or(|sid| pending_sync_v2_batch_count(sid) == 0);
                 if v2_done && v2_chunk_idx + 1 < v2_chunks.len() {
-                    // This chunk is in; release it (591 Success, acked) and ask for the next
-                    // 30 conversations. The phone already approved this device, so follow-up
-                    // sessions normally start without another tap.
+                    // Chunk done: release it (591 Success) and request the next 30 conversations.
                     let _ = sync_v2_batch_lock().lock().await;
                     release_sync_v2_session(v2_sync_id.as_deref(), crate::socket::SYNC_DISPOSE_SUCCESS)
                         .await;
@@ -928,10 +996,8 @@ where
                             v2_chunks.len()
                         ),
                     );
-                    // Keep the running total; only clear per-session completion state.
                     SYNC_V2_LAST_SEEN.store(false, Ordering::SeqCst);
                     set_last_mobile_sync_status(None);
-                    // The 591 above is already acked; a short pause is enough between chunks.
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     match tokio::time::timeout(
                         V2_ACK_TIMEOUT + V2_NEXT_CHUNK_START_WAIT,
@@ -1037,15 +1103,13 @@ where
                     }
                 }
                 let more_v2_chunks = v2_sync_id.is_some() && v2_chunk_idx + 1 < v2_chunks.len();
-                // A V2 "success" status only ends the wait once batches have gone quiet.
                 let v2_still_busy = v2_sync_id.is_some() && !quiet;
                 if let Some(st) = last_mobile_sync_status().as_deref() {
                     if st.contains("thành công") && !more_v2_chunks && !v2_still_busy {
                         ok = true;
                         on_progress(0.95, st.to_string());
                         if v2_sync_id.is_some() {
-                            // Short pause so parallel upload batches that arrive after
-                            // `isLast=1` are downloaded and stored before `cmd 591`.
+                            // Let batches arriving after `isLast=1` land before `cmd 591`.
                             tokio::time::sleep(Duration::from_millis(1200)).await;
                             let _ = sync_v2_batch_lock().lock().await;
                         }
@@ -1071,7 +1135,6 @@ where
                     "⚠️ Hết thời gian chờ gói tin nhắn từ điện thoại (hãy giữ Zalo trên điện thoại mở)".to_string(),
                 ));
             }
-            // Done (or timed out): `cmd 591` releases the V2 session, or clean/cancel V1.
             let reason = if ok {
                 crate::socket::SYNC_DISPOSE_SUCCESS
             } else if cancelled {
@@ -1104,7 +1167,6 @@ where
                 let _ = chat::cancel_phone_sync(s, &pub_key).await;
             }
         } else if last_phone_sync_error().is_none() {
-            // Neither V2 nor V1 could be sent; never let this look like a success.
             set_last_phone_sync_error(Some(
                 "⚠️ Không gửi được yêu cầu đồng bộ tới điện thoại".to_string(),
             ));
@@ -1117,8 +1179,6 @@ where
             set_last_phone_sync_error(Some(composed));
         }
     }
-    // Phase 1a: turn noised group-sender ids from Sync V2 into real uids + names, for this
-    // import and for rows stored by earlier syncs ("người gửi hiện mã").
     if send_phone_prompt && !PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
         on_progress(0.17, "👥 Đang nhận diện người gửi trong các nhóm…".to_string());
         match resolve_noised_group_senders(s, &uin).await {
@@ -2085,8 +2145,8 @@ static NOISED_TO_THREAD_ID: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Xóa toàn bộ state/key đồng bộ điện thoại trong bộ nhớ khi chuyển/đăng xuất tài khoản.
+/// `MOBILE_TEMP_KEYS` is keyed by uin, so it is kept.
 pub fn reset_for_account_switch() {
-    // `MOBILE_TEMP_KEYS` is keyed by uin, so it is not cleared on account switch.
     set_last_mobile_sync_status(None);
     set_last_phone_sync_error(None);
     clear_sync_keys();
@@ -2427,6 +2487,7 @@ fn forget_open_sync_v2_session(sync_id: &str) {
 
 /// Close every Sync V2 session left open by earlier attempts, one `cmd 591` at a time,
 /// before a new session is opened. Returns how many were acked.
+/// One dispose attempt per leftover id; batches still pushed for it are disposed again on arrival.
 async fn dispose_leftover_sync_v2_sessions(uin: &str) -> usize {
     let leftovers = load_open_sync_v2_sessions(uin);
     if leftovers.is_empty() {
@@ -2445,8 +2506,6 @@ async fn dispose_leftover_sync_v2_sessions(uin: &str) -> usize {
         if dispose_sync_v2_session(&sid, crate::socket::SYNC_DISPOSE_OUTDATED).await {
             acked += 1;
         }
-        // One attempt per leftover: an id the server never acks must not delay every
-        // later sync. Batches still pushed for it are disposed again on arrival.
         forget_open_sync_v2_session(&sid);
     }
     acked
@@ -2783,7 +2842,6 @@ pub fn decompress_sync_payload_capped(buf: &[u8], cap: u64) -> Result<Vec<u8>> {
     match attempt {
         Ok(out) => Ok(out),
         Err(e) if e.is::<SyncPayloadTooLarge>() => Err(e),
-        // Not actually compressed (or corrupt): keep the raw bytes as before.
         Err(_) => Ok(buf.to_vec()),
     }
 }
@@ -3643,6 +3701,7 @@ fn sync_v2_cache_refresh_due() -> bool {
     due
 }
 
+/// Each batch is written in one transaction (upsert errors are ignored per row), and the thread cache is only refreshed when a thread was added, on the last batch, or every few seconds.
 pub(crate) async fn import_sync_v2_messages_inner(
     s: &Session,
     url: &str,
@@ -3702,8 +3761,6 @@ pub(crate) async fn import_sync_v2_messages_inner(
     let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
     let threads_before = cached_threads.len();
 
-    // One transaction per batch: ~2000 single-row autocommits per batch were a large part of
-    // the per-batch cost. Upsert errors are already ignored per row, so COMMIT is safe.
     let _ = store.conn.execute_batch("BEGIN");
     let mut imported = 0;
     for part in partitions {
@@ -3787,8 +3844,6 @@ pub(crate) async fn import_sync_v2_messages_inner(
 
     let _ = store.conn.execute_batch("COMMIT");
 
-    // Re-hydrating every thread and rewriting the thread cache after each batch dominated large
-    // syncs; do it when a thread was added, on the last batch, or at most every few seconds.
     let new_threads = cached_threads.len() != threads_before;
     if new_threads || is_last || sync_v2_cache_refresh_due() {
         let _ = store.hydrate_threads(&mut cached_threads, 50);

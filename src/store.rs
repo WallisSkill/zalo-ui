@@ -1432,17 +1432,80 @@ impl MessageStore {
     /// (letters in an otherwise numeric id space).
     pub fn noised_sender_threads(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT thread_id FROM messages WHERE sender_id GLOB '*[A-Z]*'",
+            "SELECT DISTINCT thread_id FROM messages WHERE length(sender_id) BETWEEN 20 AND 40 AND sender_id GLOB '*[A-Z]*' AND sender_id NOT GLOB '*[^0-9A-Z]*'",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(std::result::Result::ok).collect())
     }
 
-    /// Distinct sender ids that are still Sync V2 noised ids.
+    /// Lazily create the sender lookup caches (no schema version bump: both are disposable).
+    fn ensure_sender_cache_tables(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sync_global_ids (\
+                 global_id TEXT PRIMARY KEY, uid TEXT NOT NULL);\
+             CREATE TABLE IF NOT EXISTS sender_names (\
+                 uid TEXT PRIMARY KEY, name TEXT NOT NULL, checked_at INTEGER NOT NULL);",
+        )?;
+        Ok(())
+    }
+
+    /// Every remembered Sync V2 `global_id -> uid` mapping.
+    pub fn load_global_id_map(&self) -> Result<Vec<(String, String)>> {
+        self.ensure_sender_cache_tables()?;
+        let mut stmt = self.conn.prepare("SELECT global_id, uid FROM sync_global_ids")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.filter_map(std::result::Result::ok).collect())
+    }
+
+    /// Remember `global_id -> uid` mappings.
+    pub fn save_global_id_map(&mut self, pairs: &[(String, String)]) -> Result<()> {
+        self.ensure_sender_cache_tables()?;
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare("INSERT OR REPLACE INTO sync_global_ids (global_id, uid) VALUES (?1, ?2)")?;
+            for (gid, uid) in pairs {
+                stmt.execute(params![gid, uid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Cached names (`name` may be empty: looked up, none found) checked after `since_secs`.
+    pub fn cached_sender_names(&self, since_secs: i64) -> Result<Vec<(String, String)>> {
+        self.ensure_sender_cache_tables()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT uid, name FROM sender_names WHERE checked_at >= ?1")?;
+        let rows = stmt.query_map(params![since_secs], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.filter_map(std::result::Result::ok).collect())
+    }
+
+    /// Record name lookups; an empty name marks "looked up, nothing found".
+    pub fn save_sender_names(&mut self, names: &[(String, String)], now_secs: i64) -> Result<()> {
+        self.ensure_sender_cache_tables()?;
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO sender_names (uid, name, checked_at) VALUES (?1, ?2, ?3)",
+            )?;
+            for (uid, name) in names {
+                stmt.execute(params![uid, name, now_secs])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Distinct sender ids that are still Sync V2 noised ids (upper-case/digit tokens; older
+    /// imports stored plain display names such as "Quang Huy" in `sender_id`).
     pub fn noised_sender_ids(&self) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT DISTINCT sender_id FROM messages WHERE sender_id GLOB '*[A-Z]*'")?;
+            .prepare("SELECT DISTINCT sender_id FROM messages WHERE length(sender_id) BETWEEN 20 AND 40 AND sender_id GLOB '*[A-Z]*' AND sender_id NOT GLOB '*[^0-9A-Z]*'")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(std::result::Result::ok).collect())
     }

@@ -72,7 +72,6 @@ pub(crate) fn show(
         return false;
     }
 
-    // Fade the whole overlay out over the last 0.35s (or 0.15s reduced).
     let fade_len = if animations { 0.35 } else { 0.15 };
     let overlay_alpha = clamp01(((total as f32) - t) / fade_len);
 
@@ -82,7 +81,6 @@ pub(crate) fn show(
         .fixed_pos(screen.min)
         .interactable(true)
         .show(ctx, |ui| {
-            // Swallow pointer input so nothing underneath reacts while the intro is up.
             let _ = ui.allocate_rect(screen, Sense::click_and_drag());
             let p = ui.painter();
             p.rect_filled(screen, 0.0, with_alpha(BG, overlay_alpha));
@@ -98,7 +96,6 @@ pub(crate) fn show(
                 (1.0, 1.0, clamp01(t / REDUCED_SECS as f32))
             };
 
-            // Thin gold underline below the logo (WiS accent), grows with the logo.
             let line_w = 56.0 * clamp01(logo_k);
             p.line_segment(
                 [
@@ -108,7 +105,6 @@ pub(crate) fn show(
                 Stroke::new(2.0_f32, with_alpha(GOLD, overlay_alpha * clamp01(logo_k))),
             );
 
-            // Logo card.
             let side = 132.0 * logo_k.max(0.0);
             if side > 1.0 {
                 let rect = Rect::from_center_size(center, Vec2::splat(side));
@@ -126,7 +122,6 @@ pub(crate) fn show(
                 }
             }
 
-            // Title + tagline slide up into place.
             let rise = (1.0 - text_k) * 14.0;
             let title_pos = Pos2::new(screen.center().x, center.y + 104.0 + rise);
             p.text(
@@ -144,7 +139,6 @@ pub(crate) fn show(
                 with_alpha(SUBTITLE, text_k * overlay_alpha),
             );
 
-            // Thin loading bar.
             let bar_w = 180.0;
             let bar_y = title_pos.y + 70.0;
             let track = Rect::from_center_size(Pos2::new(screen.center().x, bar_y), Vec2::new(bar_w, 3.0));
@@ -179,7 +173,6 @@ mod tests {
         assert!((ease_out(1.0) - 1.0).abs() < 1e-6);
         assert!((ease_out_back(1.0) - 1.0).abs() < 1e-6);
         assert!(ease_out_back(0.0).abs() < 1e-6);
-        // Overshoot stays bounded so the logo never pops far past its size.
         let peak = (0..=100).map(|i| ease_out_back(i as f32 / 100.0)).fold(0.0, f32::max);
         assert!(peak > 1.0 && peak < 1.15);
     }

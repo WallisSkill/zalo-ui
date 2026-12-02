@@ -171,6 +171,7 @@ fn extract_pdf(bytes: &[u8]) -> Result<String, String> {
     pdf_extract::extract_text_from_mem(bytes).map_err(|e| format!("Không đọc được PDF: {e}"))
 }
 
+/// The declared entry size is attacker-controlled, so the cap is also enforced on the decompressed stream.
 fn read_zip_entry(bytes: &[u8], name: &str) -> Result<String, String> {
     let cursor = Cursor::new(bytes);
     let mut archive =
@@ -178,8 +179,6 @@ fn read_zip_entry(bytes: &[u8], name: &str) -> Result<String, String> {
     let file = archive
         .by_name(name)
         .map_err(|_| format!("Thiếu {name} trong file Office."))?;
-    // Reject on the declared size first, then enforce the cap on the actual
-    // decompressed stream because the header size is attacker-controlled.
     if file.size() > MAX_ZIP_ENTRY_BYTES {
         return Err(ZIP_TOO_LARGE_MSG.to_string());
     }
@@ -220,7 +219,6 @@ fn ensure_zip_within_budget(bytes: &[u8]) -> Result<(), String> {
     let mut remaining = MAX_ZIP_TOTAL_BYTES;
     for i in 0..archive.len() {
         let Ok(f) = archive.by_index(i) else {
-            // Encrypted/unsupported entries are left for calamine to reject.
             continue;
         };
         let cap = remaining.min(MAX_ZIP_ENTRY_BYTES);
@@ -547,10 +545,9 @@ where
     Ok(sections.join("\n\n"))
 }
 
+/// Zip-based formats are bomb-checked before calamine decompresses them; legacy .xls is uncompressed OLE.
 fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<String, String> {
     use calamine::{Ods, Xls, Xlsb, Xlsx, open_workbook_auto_from_rs, open_workbook_from_rs};
-    // Zip-based formats (xlsx/xlsm/xlsb/ods) are bomb-checked before calamine
-    // decompresses them unbounded. Legacy .xls is an OLE container (no compression).
     if bytes.starts_with(b"PK") {
         ensure_zip_within_budget(bytes)?;
     }

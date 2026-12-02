@@ -147,11 +147,9 @@ pub fn log_error(context: &str, err: &str) {
 
 /// Ghi log sync ra file `sync_debug.log` (luôn ghi, kể cả production) để
 /// chẩn đoán đồng bộ điện thoại. Xoay file khi > 1MB.
+/// The whole line is built first and written once under a lock; per-field writes interleaved across tasks (#236).
 pub fn log_sync(msg: &str) {
     use std::io::Write;
-    // Many tasks log concurrently (socket loop, control handlers, the sync driver).
-    // `writeln!` on an unbuffered `File` issues several `write` calls per line, so lines
-    // interleaved (#236). Build the whole line first and write it once under a lock.
     static SYNC_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let now = crate::login::unix_now();
     let line = format_sync_log_line(now, msg);

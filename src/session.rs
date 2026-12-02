@@ -1191,7 +1191,6 @@ impl Session {
 
         self.login = saved.login;
         if let (Some(login), Some(tk)) = (self.login.as_ref(), saved.mobile_temp_key.as_deref()) {
-            // Restore only when nothing fresher is known for this account in this process.
             if crate::history_sync::mobile_temp_key_for(&login.uin).is_empty() {
                 crate::history_sync::set_mobile_temp_key_for(&login.uin, tk);
             }

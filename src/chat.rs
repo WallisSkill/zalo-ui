@@ -3081,6 +3081,7 @@ fn read_mp4_moov_box(path: &std::path::Path) -> Option<Vec<u8>> {
 /// # Errors
 /// Returns an error when not logged in, the file is unreadable or empty, or every upload
 /// and send path fails.
+/// Only photos are held in RAM (dimension probe); videos and documents are streamed from disk (#229).
 pub async fn send_attachment_in_layout(
     s: &Session,
     to_id: &str,
@@ -3113,8 +3114,6 @@ pub async fn send_attachment_in_layout(
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
     );
     let is_video = matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v");
-    // Only photos are held in RAM (dimension probe needs the decoded image). Videos and
-    // documents are streamed from disk one chunk at a time (#229).
     let file_bytes: Vec<u8> = if is_image {
         std::fs::read(file_path)?
     } else {
@@ -3471,7 +3470,6 @@ pub async fn send_attachment_in_layout(
     }
 
     if is_video && !file_url.is_empty() {
-        // Only the `moov` box is needed for duration/size; never load the whole video.
         let moov = {
             let path = file_path.to_path_buf();
             tokio::task::spawn_blocking(move || read_mp4_moov_box(&path))
@@ -11923,6 +11921,7 @@ pub async fn request_phone_sync_v2_http(
 /// (`GetGlobalNoisedIdsHandler` @ `app.asar`: `getprofiles/v2` → `profile.globalId` cho 1-1,
 /// `getmg-v2` → `groupInfo.globalId` cho nhóm; KHÔNG dùng `/api/znoise` vì `znoise` trả ID khác
 /// khiến iPhone báo `transfer_error` `err=999` cho mọi partition).
+/// Group profiles are fetched in small batches: one `getmg-v2` call with ~100 groups silently drops some of them.
 pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<String> {
     let own_uin = s
         .login
@@ -12071,8 +12070,6 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
 
     if !gids.is_empty() {
         let raw_gids: Vec<String> = gids.iter().map(|(c, _)| c.clone()).collect();
-        // One `getmg-v2` call with ~100 groups only returns part of them, silently dropping
-        // the rest from the sync (groups with 0 synced messages). Ask in small batches.
         let mut info_map = serde_json::Map::new();
         for chunk in raw_gids.chunks(20) {
             if let Ok((part, _)) = fetch_group_profiles(s, chunk).await {
@@ -12100,55 +12097,75 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
     partitions
 }
 
+/// Concurrent requests for sender-id / name lookups after a sync.
+const SENDER_LOOKUP_CONCURRENCY: usize = 6;
+/// Ids per `/api/gid/decrypt` request.
+const GID_DECRYPT_BATCH: usize = 100;
+/// Uids per `/api/social/group/members` request: Zalo PC's `group_config.num_max_member_a_req`.
+const GROUP_MEMBERS_BATCH: usize = 300;
+
 /// `GET {profile}/api/gid/decrypt` (cmd 12054): global noised ids -> real uids.
 ///
 /// Mirrors Zalo PC `getUidFromGlobalNoiseId` (`app.asar`): params are
 /// `{"globalUids": JSON.stringify([...])}` and `data` is a `{globalId: uid}` map that Zalo PC
-/// stores in its `_globalIdMap`. Requests 50 ids at a time.
+/// stores in its `_globalIdMap`. A few requests in flight.
 pub async fn decrypt_global_ids(
     s: &Session,
     global_ids: &[String],
 ) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    if s.login.is_none() {
+    if s.login.is_none() || global_ids.is_empty() {
         return out;
     }
-    for chunk in global_ids.chunks(50) {
-        let Ok(list) = serde_json::to_string(chunk) else {
-            continue;
-        };
-        let body = json!({ "globalUids": list });
-        let Ok(enc) = s.encoded_params(&body) else {
-            continue;
-        };
-        let url = format!(
-            "{}/api/gid/decrypt?{}&params={enc}",
-            s.domains.profile,
-            s.common_params()
-        );
-        let Ok(resp) = s.get(&url).await else {
-            continue;
-        };
-        let mut dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-        if let Some(d_str) = dec.get("data").and_then(Value::as_str) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(d_str.trim()) {
-                dec["data"] = parsed;
-            }
+    let chunks: Vec<&[String]> = global_ids.chunks(GID_DECRYPT_BATCH).collect();
+    for wave in chunks.chunks(SENDER_LOOKUP_CONCURRENCY) {
+        let results = futures_util::future::join_all(
+            wave.iter().map(|chunk| decrypt_global_ids_chunk(s, chunk)),
+        )
+        .await;
+        for pairs in results {
+            out.extend(pairs);
         }
-        let data = dec
-            .pointer("/data/data")
-            .filter(|v| v.is_object())
-            .or_else(|| dec.get("data"));
-        if let Some(map) = data.and_then(Value::as_object) {
-            for (gid, v) in map {
-                let uid = v
-                    .as_str()
-                    .map(|x| x.trim().to_string())
-                    .or_else(|| v.as_u64().map(|n| n.to_string()))
-                    .unwrap_or_default();
-                if !uid.is_empty() && uid != "0" && uid.bytes().all(|b| b.is_ascii_digit()) {
-                    out.insert(gid.trim().to_string(), uid);
-                }
+    }
+    out
+}
+
+async fn decrypt_global_ids_chunk(s: &Session, chunk: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(list) = serde_json::to_string(chunk) else {
+        return out;
+    };
+    let body = json!({ "globalUids": list });
+    let Ok(enc) = s.encoded_params(&body) else {
+        return out;
+    };
+    let url = format!(
+        "{}/api/gid/decrypt?{}&params={enc}",
+        s.domains.profile,
+        s.common_params()
+    );
+    let Ok(resp) = s.get(&url).await else {
+        return out;
+    };
+    let mut dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    if let Some(d_str) = dec.get("data").and_then(Value::as_str) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(d_str.trim()) {
+            dec["data"] = parsed;
+        }
+    }
+    let data = dec
+        .pointer("/data/data")
+        .filter(|v| v.is_object())
+        .or_else(|| dec.get("data"));
+    if let Some(map) = data.and_then(Value::as_object) {
+        for (gid, v) in map {
+            let uid = v
+                .as_str()
+                .map(|x| x.trim().to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                .unwrap_or_default();
+            if !uid.is_empty() && uid != "0" && uid.bytes().all(|b| b.is_ascii_digit()) {
+                out.push((gid.trim().to_string(), uid));
             }
         }
     }
@@ -12162,16 +12179,20 @@ pub async fn lookup_display_names(
     uids: &[String],
 ) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    for chunk in uids.chunks(50) {
-        let Ok(profiles) = get_mini_profiles(s, chunk).await else {
-            continue;
-        };
-        for (uid, p) in profiles {
-            let clean = uid.split('_').next().unwrap_or(&uid).trim().to_string();
-            if let Some(name) = pick_str(&p, &["displayName", "zaloName", "name", "display_name"])
-                .filter(|n| !n.trim().is_empty())
-            {
-                out.insert(clean, name);
+    let chunks: Vec<&[String]> = uids.chunks(GROUP_MEMBERS_BATCH).collect();
+    for wave in chunks.chunks(SENDER_LOOKUP_CONCURRENCY) {
+        let results =
+            futures_util::future::join_all(wave.iter().map(|chunk| get_mini_profiles(s, chunk)))
+                .await;
+        for profiles in results.into_iter().flatten() {
+            for (uid, p) in profiles {
+                let clean = uid.split('_').next().unwrap_or(&uid).trim().to_string();
+                if let Some(name) =
+                    pick_str(&p, &["displayName", "zaloName", "name", "display_name"])
+                        .filter(|n| !n.trim().is_empty())
+                {
+                    out.insert(clean, name);
+                }
             }
         }
     }

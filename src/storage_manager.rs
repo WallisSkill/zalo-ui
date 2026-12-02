@@ -223,7 +223,6 @@ pub fn relocate_storage_dirs(old_root: &Path, new_root: &Path) -> Result<(), Str
             return Err(e);
         }
         for src in copied_sources {
-            // The verified copy is authoritative now; a leftover source only costs disk.
             if let Err(e) = std::fs::remove_dir_all(&src) {
                 crate::logger::log_error(
                     "storage_manager::relocate_storage_dirs",
@@ -275,7 +274,6 @@ fn rollback_created(created: &[PathBuf]) {
 fn copy_file_verified(src: &Path, dst: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let mut input = std::fs::File::open(src)?;
     let expected = input.metadata()?.len();
-    // `create_new` makes the existence check and creation one atomic step.
     let mut output = match std::fs::OpenOptions::new().write(true).create_new(true).open(dst) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

@@ -18,6 +18,42 @@ pub(super) fn session_matches_active(s: &Session) -> bool {
 
 /// Download, decrypt, and import a single Sync V2 message batch (`batchType == 1`),
 /// releasing `inflight` before computing final completion status.
+/// Shortly after startup, resolve leftover Sync V2 sender ids and fill missing sender names
+/// for messages stored by earlier syncs (cached in the account DB, so later starts are cheap),
+/// then refresh the thread list if anything changed.
+fn spawn_sender_name_backfill(
+    session: std::sync::Arc<tokio::sync::Mutex<crate::session::Session>>,
+    gui_tx: GuiTx,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let s = session.lock().await.clone();
+        let Some(uin) = s
+            .login
+            .as_ref()
+            .map(|l| l.uin.clone())
+            .filter(|u| !u.is_empty())
+        else {
+            return;
+        };
+        match crate::history_sync::resolve_noised_group_senders(&s, &uin).await {
+            Ok(0) => {}
+            Ok(n) => {
+                crate::logger::log_sync(&format!("khởi động: cập nhật người gửi cho {n} tin"));
+                let mut threads = crate::chat::load_threads_cache_for(&uin);
+                if let Ok(store) =
+                    crate::store::MessageStore::open(&crate::store::db_path_for_account(&uin))
+                {
+                    let _ = store.hydrate_threads(&mut threads, 50);
+                }
+                crate::chat::save_threads_cache_for(&uin, &threads);
+                let _ = gui_tx.send(GuiEvent::ThreadsUpdated(threads));
+            }
+            Err(e) => crate::logger::log_sync(&format!("khởi động: nhận diện người gửi lỗi: {e}")),
+        }
+    });
+}
+
 async fn process_sync_v2_msg_batch(
     s: &Session,
     uin: &str,
@@ -117,8 +153,7 @@ pub(super) async fn handle_mobile_sync_controls(
             crate::chat::MobileSyncControlEvent::TransferAfterLogin { temp_key } => {
                 crate::history_sync::set_mobile_temp_key_for(&uin, &temp_key);
                 crate::history_sync::log_temp_key_presence("nhận transfer_after_login", temp_key.len());
-                // Persist with the saved session so phone sync still works after a restart
-                // (#236). Disk I/O stays off the async executor.
+                // Persisted with the session so phone sync survives a restart (#236); disk I/O off the executor.
                 let uin_persist = uin.clone();
                 let temp_key_persist = temp_key.clone();
                 let persisted = tokio::task::spawn_blocking(move || {
@@ -229,10 +264,7 @@ pub(super) async fn handle_mobile_sync_controls(
                 if crate::history_sync::active_v2_sync_id().as_deref() != Some(sync_id.as_str()) {
                     // Send `cmd 591` (OutDated) at most once per stale session; replayed `603_1`
                     // batches would otherwise flood the socket with duplicate dispose frames.
-                    // The batch cannot be imported: its ephemeral key and session record belong
-                    // to an earlier attempt and are no longer in memory. Dispose it in the
-                    // background; `dispose_sync_v2_session` sends 591s one at a time and waits
-                    // for each ack, so many stale ids never turn into a burst (#222).
+                    // Stale batch from an earlier attempt: dispose it in the background, one acked 591 at a time (#222).
                     if crate::history_sync::mark_stale_sync_v2_disposed(&sync_id) {
                         crate::logger::log_sync(&format!(
                             "bỏ qua + dọn 591 batch cũ: sync={} type={}",
@@ -437,15 +469,12 @@ pub(super) async fn handle_mobile_sync_controls(
                     "sync v2 error: sync={sync_id} err={err} last={is_last} msg={message}"
                 ));
                 let total = crate::history_sync::sync_v2_imported_count();
-                // `502` is a per-partition skip (e.g. an OA/unavailable conversation). The phone
-                // can flag it `isLast=1` and still upload the real batches right after, so it
-                // must never end the session; the sync loop finishes once batches go quiet.
+                // 502 is a per-partition skip that may carry isLast=1; it must never end the session.
                 let partition_skip = err == 502;
                 if is_last && (partition_skip || total > 0) {
                     crate::history_sync::mark_sync_v2_last_seen();
                 }
                 let note = if !is_last || partition_skip || total > 0 {
-                    // Không đặt chữ "Lỗi"/"thành công" để tiến trình tiếp tục chờ batch thật phía sau.
                     format!(
                         "⏳ Điện thoại bỏ qua 1 phân vùng (mã {err}) — đang tiếp tục nhận các gói tin còn lại…"
                     )
@@ -1300,6 +1329,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     }
                     let _ = crate::login::get_server_info(&s).await;
                 }
+                spawn_sender_name_backfill(session.clone(), gui_tx.clone());
                 // Message poll timer (HTTP `lp_chat` fallback). Match Zalo PC native behavior:
                 // when the real-time `zpw_ws` WebSocket is connected & authenticated, let WS
                 // carry live/offline pushes instead of hammering HTTP `lp_chat` every 1.2 s.
@@ -4303,9 +4333,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let file_path = url.strip_prefix("local://").unwrap_or(&url);
                                         (std::fs::read(file_path).ok(), false, false, url.clone())
                                     } else {
-                                        // Only the HTTP client is needed: never clone the whole session,
-                                        // and never wait forever on its lock while a long sync holds it,
-                                        // or every photo stays on "Đang tải hình ảnh..." (#217).
+                                        // Clone only the HTTP client and never block on the session lock during a sync (#217).
                                         let client = match tokio::time::timeout(
                                             std::time::Duration::from_secs(10),
                                             session_clone.lock(),
@@ -4407,8 +4435,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let Ok(_decode_permit) = decode_sem.acquire_owned().await else {
                                     return;
                                 };
-                                // A panicking decoder must still report failure, otherwise the key
-                                // stays in `loading_stickers` and the placeholder never resolves.
                                 let panic_key = key.clone();
                                 let panic_tx = gui_tx_clone.clone();
                                 let panic_ctx = ctx_clone.clone();
@@ -4437,9 +4463,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             // Corrupt cache entry: drop it so the next request refetches.
                                             let _ = std::fs::remove_file(&cache_path);
                                         }
-                                        // Fresh network bytes that cannot be decoded will not decode on a
-                                        // retry either (unsupported format); stop the refetch loop. A bad
-                                        // cache entry was deleted above, so that case still retries once.
+                                        // Undecodable fresh bytes will not decode on retry either; stop the refetch loop.
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                             key,
                                             permanent: from_network,
@@ -5999,6 +6023,7 @@ async fn apply_github_release_update(
 /// Download a Zalo file attachment (`share.file` / `chat.file` / `/renewMedia`) and save it
 /// inside `download_dir/<account_uin>` using the sender's original filename instead of
 /// `renewMedia.doc` (#74).
+/// Streams to a temp file next to the destination: bounded RAM, and a failed download leaves nothing behind (#229).
 async fn download_attachment_with_original_name(
     client: &reqwest::Client,
     url: &str,
@@ -6024,8 +6049,6 @@ async fn download_attachment_with_original_name(
     let category = crate::storage_manager::MediaCategory::from_filename(&clean_name);
     let target_dir = crate::storage_manager::ensure_media_category_dir(account_uin, category);
 
-    // Stream to a temp file next to the destination: RAM stays bounded by the write
-    // buffer, and a failed/cancelled download leaves nothing behind (#229).
     let mut part = PartFile::create(&target_dir, &clean_name).await?;
     stream_response_to_part(resp, &mut part, MAX_ATTACHMENT_DOWNLOAD_BYTES).await?;
     part.persist_unique(target_dir, clean_name).await
@@ -6186,13 +6209,10 @@ async fn save_media_to_downloads(
     let category = crate::storage_manager::MediaCategory::from_filename(&name);
     let media_dir = crate::storage_manager::ensure_media_category_dir(&uin, category);
     let target_dir = crate::account_manager::os_downloads_dir();
-    // Stream to disk instead of buffering the whole photo/video in RAM (#229).
     let mut part = PartFile::create(&target_dir, &name).await?;
     stream_response_to_part(resp, &mut part, MAX_ATTACHMENT_DOWNLOAD_BYTES).await?;
     let (final_name, final_path) = part.persist_unique(target_dir, name.clone()).await?;
     let saved = std::path::PathBuf::from(&final_path);
-    // Best-effort archive copy into the account media folder, via a temp file so a
-    // failed copy never leaves a truncated file under the final name.
     let _ = tokio::task::spawn_blocking(move || {
         let media_copy = media_dir.join(&name);
         if !media_copy.exists() {

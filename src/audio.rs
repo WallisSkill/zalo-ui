@@ -629,10 +629,6 @@ pub fn list_output_devices() -> Result<Vec<String>> {
     enumerate_device_names(false).ok_or_else(|| anyhow::anyhow!("audio device enumeration failed"))
 }
 
-// ---------------------------------------------------------------------------------------------
-// Audio device owner thread (#170)
-// ---------------------------------------------------------------------------------------------
-
 /// Job executed on the audio device owner thread.
 type DeviceJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -657,15 +653,13 @@ fn audio_device_thread() -> Option<&'static std::sync::mpsc::Sender<DeviceJob>> 
                 .name("audio-device-owner".into())
                 .spawn(move || {
                     let _ = std::panic::catch_unwind(|| {
-                        // Forces cpal to create its device enumerator on this thread.
                         let host = cpal::default_host();
                         let _ = host.default_input_device();
                         let _ = host.default_output_device();
                     });
                     let _ = ready_tx.send(());
                     while let Ok(job) = rx.recv() {
-                        // cpal unwraps COM results inside its device iterator; a panicking job must
-                        // not kill this thread (and with it the enumerator's apartment).
+                        // A panicking job must not kill this thread (and its COM apartment).
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                     }
                 });
@@ -784,10 +778,6 @@ pub(crate) fn default_device_name_here(input: bool) -> Option<String> {
 }
 
 
-// ---------------------------------------------------------------------------------------------
-// Band-limited resampler (#160)
-// ---------------------------------------------------------------------------------------------
-
 /// Zero crossings of the sinc kernel on each side, measured at the filter cutoff.
 const SINC_ZERO_CROSSINGS: f64 = 12.0;
 /// Sub-sample phases in the precomputed kernel table (linearly interpolated in between).
@@ -821,7 +811,6 @@ impl SincResampler {
         let in_rate = in_rate.max(1);
         let out_rate = out_rate.max(1);
         let ratio = out_rate as f64 / in_rate as f64;
-        // Cutoff relative to the input Nyquist frequency.
         let cutoff = ratio.min(1.0) * SINC_PASSBAND;
         let half = ((SINC_ZERO_CROSSINGS / cutoff).ceil() as usize).clamp(4, 256);
         let taps = 2 * half;
@@ -831,13 +820,11 @@ impl SincResampler {
             let frac = p as f64 / SINC_PHASES as f64;
             let mut sum = 0.0f64;
             for (j, v) in vals.iter_mut().enumerate() {
-                // Distance from the output instant to input sample `i0 - (half - 1) + j`.
                 let x = (half as f64 - 1.0) - j as f64 + frac;
                 let u = x / half as f64;
                 let w = if u.abs() >= 1.0 {
                     0.0
                 } else {
-                    // Blackman window.
                     0.42 + 0.5 * (std::f64::consts::PI * u).cos()
                         + 0.08 * (2.0 * std::f64::consts::PI * u).cos()
                 };
@@ -850,7 +837,6 @@ impl SincResampler {
                 *v = cutoff * sinc * w;
                 sum += *v;
             }
-            // Unity DC gain for every phase.
             let norm = if sum.abs() > 1e-12 { 1.0 / sum } else { 1.0 };
             for (dst, v) in table[p * taps..(p + 1) * taps].iter_mut().zip(vals.iter()) {
                 *dst = (v * norm) as f32;

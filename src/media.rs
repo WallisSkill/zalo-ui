@@ -1017,7 +1017,6 @@ fn depacketize_h264(
         return false;
     }
     if is_annexb(payload) {
-        // A pending fragmented access unit never got its last fragment.
         let lost = !asm.buf.is_empty();
         asm.buf.clear();
         asm.last_seq = None;
@@ -1180,7 +1179,6 @@ fn split_annexb_nals(au: &[u8]) -> Vec<&[u8]> {
     while i + 3 <= au.len() {
         if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
             if let Some(s) = cur_start {
-                // A 4-byte start code (or trailing_zero_8bits) leaves zero bytes after the NAL.
                 let mut e = i;
                 while e > s && au[e - 1] == 0 {
                     e -= 1;
@@ -1553,8 +1551,7 @@ fn spawn_camera_capture_thread(
                 continue;
             }
 
-            // Only probe for ffmpeg when a capture process has to be (re)started: this used to run on
-            // every 8 KiB read of the camera stream (PATH/WinGet directory scans hundreds of times/s).
+            // Probe for ffmpeg only on (re)start, not on every camera read.
             if child_opt.is_none() && !is_ffmpeg_available() {
                 if !warned_missing {
                     warned_missing = true;
@@ -2241,10 +2238,6 @@ fn select_outbound_video_au(
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Call audio devices (#170 device switching, #160 quality, #206 robustness)
-// ---------------------------------------------------------------------------------------------
-
 /// Name of the microphone the running call actually captures from (empty when none).
 static ACTIVE_MIC_NAME: Mutex<String> = Mutex::new(String::new());
 
@@ -2282,7 +2275,6 @@ where
     f32: cpal::FromSample<T>,
 {
     let channels = (cfg.channels as usize).max(1);
-    // Half a second of device-rate audio; beyond that the media loop is not keeping up.
     let cap = (cfg.sample_rate.0 as usize / 2).max(4096);
     dev.build_input_stream(
         cfg,
@@ -2347,7 +2339,6 @@ where
                     *slot = s;
                 }
             }
-            // Trailing partial frame (never expected): silence.
             let tail = frames * channels;
             for slot in &mut data[tail..] {
                 *slot = T::EQUILIBRIUM;
@@ -2452,11 +2443,11 @@ struct CallAudioIo {
     last_default_poll: std::time::Instant,
     /// Pending asynchronous "default device names" query (input, output).
     default_query: Option<std::sync::mpsc::Receiver<(Option<String>, Option<String>)>>,
-    gui_tx: Option<crate::gui::GuiTx>,
+    gui_tx: Option<VideoFrameTx>,
 }
 
 impl CallAudioIo {
-    fn new(gui_tx: Option<crate::gui::GuiTx>) -> Self {
+    fn new(gui_tx: Option<VideoFrameTx>) -> Self {
         Self {
             input: None,
             output: None,
@@ -2497,7 +2488,6 @@ impl CallAudioIo {
             let is_pref = found.1;
             candidates.push(found);
             if is_pref {
-                // Fallback when the picked mic exists but cannot be opened (busy, exclusive mode).
                 if let Some(def) = crate::audio::resolve_call_device(true, "") {
                     candidates.push(def);
                 }
@@ -2548,7 +2538,6 @@ impl CallAudioIo {
             return;
         };
         let name = dev.name().map(|n| n.trim().to_string()).unwrap_or_default();
-        // Fresh queue sized for the new device rate; the callback of the old stream is gone.
         let probe_rate = dev
             .default_output_config()
             .map(|c| c.sample_rate().0)
@@ -2700,10 +2689,6 @@ impl Drop for CallAudioIo {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Opus receive with loss concealment (#160)
-// ---------------------------------------------------------------------------------------------
-
 /// Largest Opus frame (120 ms) at 16 kHz. The peer advertises `maxFT: 60`; the old 320-sample (20 ms)
 /// output buffer made `opus_decode` fail with BUFFER_TOO_SMALL for every 40/60 ms packet, which was
 /// then silently dropped.
@@ -2789,7 +2774,6 @@ impl OpusRx {
                             sink(&self.pcm[..n.min(frame)]);
                         }
                     }
-                    // The packet right before this one may be inside this packet's in-band FEC.
                     match self.dec.decode_float(payload, &mut self.pcm[..frame], true) {
                         Ok(n) => {
                             self.fec_recovered += 1;
@@ -2836,6 +2820,7 @@ fn new_call_opus_encoder() -> Option<Encoder> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Audio failures never end the media loop: video and RTCP keep running while `CallAudioIo::poll_devices` reopens the streams.
 fn run_media_loop(
     stop: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
@@ -2851,7 +2836,7 @@ fn run_media_loop(
     relay_token: u32,
     slot_idx: u16,
     is_video: bool,
-    gui_tx: Option<crate::gui::GuiTx>,
+    gui_tx: Option<VideoFrameTx>,
     egui_ctx: Option<eframe::egui::Context>,
 ) {
     let (h264_tx, h264_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(120);
@@ -2890,10 +2875,7 @@ fn run_media_loop(
         );
     }
     let mut primary_asm = VideoAssembler::default();
-    // Audio failures (no mic, unsupported format, device busy) no longer end the media loop: video and
-    // RTCP keep running and the streams are retried / reopened by `CallAudioIo::poll_devices`.
     crate::audio::ensure_audio_device_owner();
-    // Only the primary leg reports device switches in the status bar (group calls run one loop per leg).
     let mut audio_io = CallAudioIo::new(if slot_idx == 0 { gui_tx_extra.clone() } else { None });
     audio_io.open_input(false);
     audio_io.open_output();
@@ -2975,9 +2957,7 @@ fn run_media_loop(
         audio_io.poll_devices();
         audio_io.pump_capture();
         let mut frame: Vec<f32> = audio_io.take_frame().unwrap_or_default();
-        // Keep the RTP clock running with silence only when the mic is missing or stalled. With a live mic
-        // the old 20 ms threshold fired on ordinary callback jitter and spliced zero frames (clicks) into
-        // the voice stream.
+        // Pad with silence only when the mic is missing or stalled; callback jitter caused clicks.
         let silence_after = if audio_io.input.is_some() {
             Duration::from_millis(60)
         } else {
@@ -3552,8 +3532,7 @@ fn run_media_loop(
         wl.tick();
         // Live log (call at 18:28 UTC): the peer sent only P frames, no SPS/IDR ever arrived, ffmpeg printed
         // "non-existing PPS 0 referenced" for all of them and decoded 0 frames; we never sent a PLI back.
-        // Also when our side is audio-only or our camera is off: the peer may turn its camera on at any
-        // time and its video is undecodable until a keyframe arrives (#170 part 2).
+        // Also when our camera is off: the peer may turn its camera on at any time (#170 part 2).
         if (is_video || cam_enabled.load(Ordering::Relaxed) || rx_video.started)
             && decoder_active
             && (rx_video.started || rx_audio.started)
@@ -3843,14 +3822,11 @@ fn run_h264_ffmpeg_decoder(
     let decoded_counter = Arc::new(AtomicU64::new(0));
     let mut params = ParamSets::default();
     let mut spawn_failures = 0u32;
-    // Access unit that triggered a restart (codec switch); fed first to the new child.
     let mut carry: Option<Vec<u8>> = None;
     while !stop.load(Ordering::Relaxed) {
         synced.store(false, Ordering::Relaxed);
         let cur_codec = VideoCodec::from_u8(codec.load(Ordering::Relaxed));
         let Some(mut child) = spawn_ffmpeg_video_child(cur_codec) else {
-            // ffmpeg missing or transient spawn failure: retry a few times instead of giving up on
-            // remote video for the rest of the call.
             spawn_failures += 1;
             if spawn_failures > 5 {
                 return;
@@ -3986,8 +3962,7 @@ fn run_h264_ffmpeg_decoder(
                 }
             }
 
-            // Write the access unit followed by an AUD so ffmpeg's parser knows the access unit is
-            // complete and emits the frame immediately.
+            // The trailing AUD tells ffmpeg the access unit is complete, so it emits the frame at once.
             if stdin.write_all(&prepared.data).is_err() || stdin.write_all(cur_codec.aud()).is_err() {
                 crate::voip_log::line(
                     "VDEC",

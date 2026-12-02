@@ -6872,8 +6872,6 @@ impl ZaloGuiApp {
         let mut retry_clicked = false;
 
         let has_err = call.error_reason.is_some();
-        // A voice call shows the video stage as soon as the peer's camera frames arrive (the peer can
-        // switch its camera on mid-call).
         let is_video_stage = (call.is_video
             || call.is_group
             || self.sticker_textures.contains_key("call_remote_video"))
@@ -7103,8 +7101,7 @@ impl ZaloGuiApp {
                             ctx.request_repaint_after(Duration::from_millis(120));
                         }
 
-                        // Show the mic the call really captures from; the first list entry used to be
-                        // shown for "system default", which looked like the selection never changed (#170).
+                        // Show the mic the call really captures from, not the first list entry (#170).
                         let active_mic = crate::media::active_call_mic_name();
                         let cur_mic_owned = if self.settings.selected_mic_device.is_empty() {
                             if active_mic.is_empty() {

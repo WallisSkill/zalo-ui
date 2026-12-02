@@ -35,6 +35,7 @@ fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> 
 /// Set once `data_dir::initialize` succeeded and the working directory is the data folder.
 static DATA_DIR_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Before the data folder exists, no crash.log is written to the launch directory.
 fn append_startup_log(line: &str) {
     use std::io::Write;
     let ts = std::time::SystemTime::now()
@@ -43,8 +44,6 @@ fn append_startup_log(line: &str) {
         .unwrap_or(0);
     let entry = format!("[{ts}] {line}\n");
     let fallback = std::env::temp_dir().join("wiszalo-startup.log");
-    // Before the data folder is set up the working directory is wherever the user launched
-    // from; never drop a crash.log there (argument errors must leave no side effects).
     let mut targets = Vec::with_capacity(2);
     if DATA_DIR_READY.load(std::sync::atomic::Ordering::Acquire) {
         targets.push(std::path::PathBuf::from("crash.log"));
@@ -73,8 +72,7 @@ fn show_startup_notice(text: &str) {
         let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
         let body = wide(text);
         let title = wide("WiS Zalo");
-        // SAFETY: both buffers are nul-terminated UTF-16 that outlive the modal call; a null
-        // owner window is allowed.
+        // SAFETY: both buffers are nul-terminated UTF-16 that outlive the call; a null owner is allowed.
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
@@ -356,8 +354,7 @@ fn run(args: &[String]) -> Result<()> {
                 return Ok(());
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
-                // This process exits right away, so the in-memory log would lose it; a
-                // silent exit here is what #198 looked like, so failures are surfaced.
+                // The process exits right away, so surface the failure instead of exiting silently (#198).
                 match single_instance::notify_running_confirmed(
                     here,
                     std::time::Duration::from_secs(5),
@@ -429,7 +426,6 @@ fn run(args: &[String]) -> Result<()> {
     let session_restored = if !force_logout {
         let loaded = s.load_from_file("session.json");
         if let Err(ref e) = loaded {
-            // A damaged file must not break every launch: move it aside and start at login.
             if is_corrupt_session_error(e) {
                 s.login = None;
                 append_startup_log(&quarantine_corrupt_session("session.json", e));
@@ -581,7 +577,6 @@ fn run(args: &[String]) -> Result<()> {
         )
         .map_err(|e| anyhow::anyhow!("Không thể khởi chạy GUI: {e}"));
         if let Err(ref e) = res {
-            // `main` also logs the returned error and shows the startup notice.
             append_startup_log(&format!("EFRAME_EXIT_ERR: {e}"));
         }
         if res.is_ok() {
