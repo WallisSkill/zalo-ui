@@ -516,45 +516,80 @@ async fn start_sync_v2_session(s: &Session, partitions: &[String]) -> V2Start {
     }
 }
 
-/// Resolve Sync V2 noised sender ids stored for group messages to real uids and names, and
-/// remember the mapping so later imports resolve senders directly. Returns rows updated.
+/// Resolve Sync V2 noised sender ids to real uids (`/api/gid/decrypt`, falling back to the
+/// current group members) and fill missing sender names (`/api/social/group/members`), for
+/// rows stored by this and earlier syncs. Remembers the mapping for later imports.
+/// Returns rows updated.
 pub(crate) async fn resolve_noised_group_senders(s: &Session, uin: &str) -> Result<usize> {
     let db_path = crate::store::db_path_for_account(uin);
-    let groups: Vec<String> = {
+    let (noised, groups) = {
         let store = crate::store::MessageStore::open(&db_path)?;
-        store
+        let groups: Vec<String> = store
             .noised_sender_threads()?
             .into_iter()
             .filter(|t| t.bytes().all(|b| b.is_ascii_digit()))
-            .collect()
+            .collect();
+        (store.noised_sender_ids()?, groups)
     };
-    if groups.is_empty() {
-        return Ok(0);
+    let mut changed = 0usize;
+    if !noised.is_empty() {
+        let mut uid_of: std::collections::HashMap<String, String> =
+            chat::decrypt_global_ids(s, &noised).await;
+        let mut names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if uid_of.len() < noised.len() && !groups.is_empty() {
+            for (gid, (uid, name)) in chat::resolve_group_member_global_ids(s, &groups).await {
+                if !name.is_empty() {
+                    names.insert(uid.clone(), name);
+                }
+                uid_of.entry(gid).or_insert(uid);
+            }
+        }
+        crate::logger::log_sync(&format!(
+            "người gửi mã hoá: {} id, giải mã được {}",
+            noised.len(),
+            uid_of.len()
+        ));
+        if !uid_of.is_empty() {
+            let entries: Vec<(String, String, bool)> = uid_of
+                .iter()
+                .map(|(gid, uid)| (gid.clone(), uid.clone(), false))
+                .collect();
+            record_sync_v2_partition_map(&entries);
+            let map: Vec<(String, String, String)> = uid_of
+                .into_iter()
+                .map(|(gid, uid)| {
+                    let name = names.get(&uid).cloned().unwrap_or_default();
+                    (gid, uid, name)
+                })
+                .collect();
+            let db = db_path.clone();
+            changed += tokio::task::spawn_blocking(move || -> Result<usize> {
+                crate::store::MessageStore::open(&db)?.remap_sender_ids(&map)
+            })
+            .await??;
+        }
     }
-    let resolved = chat::resolve_group_member_global_ids(s, &groups).await;
-    crate::logger::log_sync(&format!(
-        "người gửi nhóm: {} nhóm có id mã hoá, tra được {} thành viên",
-        groups.len(),
-        resolved.len()
-    ));
-    if resolved.is_empty() {
-        return Ok(0);
+
+    // Names for every incoming sender still shown as a bare uid.
+    let unnamed = crate::store::MessageStore::open(&db_path)?.unnamed_sender_ids()?;
+    if !unnamed.is_empty() {
+        let names = chat::lookup_display_names(s, &unnamed).await;
+        crate::logger::log_sync(&format!(
+            "tên người gửi: {} uid chưa có tên, tra được {}",
+            unnamed.len(),
+            names.len()
+        ));
+        if !names.is_empty() {
+            let pairs: Vec<(String, String)> = names.into_iter().collect();
+            let db = db_path.clone();
+            changed += tokio::task::spawn_blocking(move || -> Result<usize> {
+                crate::store::MessageStore::open(&db)?.fill_sender_names(&pairs)
+            })
+            .await??;
+        }
     }
-    let entries: Vec<(String, String, bool)> = resolved
-        .iter()
-        .map(|(gid, (uid, _))| (gid.clone(), uid.clone(), false))
-        .collect();
-    record_sync_v2_partition_map(&entries);
-    let map: Vec<(String, String, String)> = resolved
-        .into_iter()
-        .map(|(gid, (uid, name))| (gid, uid, name))
-        .collect();
-    let db = db_path.clone();
-    tokio::task::spawn_blocking(move || -> Result<usize> {
-        let mut store = crate::store::MessageStore::open(&db)?;
-        store.remap_sender_ids(&map)
-    })
-    .await?
+    Ok(changed)
 }
 
 /// Append the context that explains a phone-sync failure: a missing phone-issued `temp_key`

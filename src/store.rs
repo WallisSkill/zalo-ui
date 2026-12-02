@@ -1438,6 +1438,43 @@ impl MessageStore {
         Ok(rows.filter_map(std::result::Result::ok).collect())
     }
 
+    /// Distinct sender ids that are still Sync V2 noised ids.
+    pub fn noised_sender_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT sender_id FROM messages WHERE sender_id GLOB '*[A-Z]*'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(std::result::Result::ok).collect())
+    }
+
+    /// Distinct numeric sender ids of incoming messages stored without a display name.
+    pub fn unnamed_sender_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT sender_id FROM messages \
+             WHERE is_outgoing = 0 AND (sender_name IS NULL OR sender_name = '') \
+             AND sender_id <> '' AND sender_id NOT GLOB '*[^0-9]*'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(std::result::Result::ok).collect())
+    }
+
+    /// Fill empty sender names for the given uids. Returns rows changed.
+    pub fn fill_sender_names(&mut self, names: &[(String, String)]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE messages SET sender_name = ?2 \
+                 WHERE sender_id = ?1 AND (sender_name IS NULL OR sender_name = '')",
+            )?;
+            for (uid, name) in names {
+                changed += stmt.execute(rusqlite::params![uid, name])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Rewrite noised sender ids to real uids (and fill an empty sender name). Returns rows changed.
     pub fn remap_sender_ids(&mut self, map: &[(String, String, String)]) -> Result<usize> {
         let tx = self.conn.transaction()?;

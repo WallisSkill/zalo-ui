@@ -105,7 +105,7 @@ pub(crate) fn show(
                     Pos2::new(center.x - line_w / 2.0, center.y + 78.0),
                     Pos2::new(center.x + line_w / 2.0, center.y + 78.0),
                 ],
-                Stroke::new(2.0, with_alpha(GOLD, overlay_alpha * clamp01(logo_k))),
+                Stroke::new(2.0_f32, with_alpha(GOLD, overlay_alpha * clamp01(logo_k))),
             );
 
             // Logo card.
@@ -153,7 +153,7 @@ pub(crate) fn show(
             p.rect_filled(fill, 1.5, with_alpha(ACCENT, overlay_alpha * text_k));
             p.line_segment(
                 [fill.right_top(), fill.right_bottom()],
-                Stroke::new(1.0, with_alpha(Color32::WHITE, 0.6 * overlay_alpha * text_k)),
+                Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 0.6 * overlay_alpha * text_k)),
             );
 
             p.text(

@@ -12071,7 +12071,15 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
 
     if !gids.is_empty() {
         let raw_gids: Vec<String> = gids.iter().map(|(c, _)| c.clone()).collect();
-        if let Ok((info_map, _)) = fetch_group_profiles(s, &raw_gids).await {
+        // One `getmg-v2` call with ~100 groups only returns part of them, silently dropping
+        // the rest from the sync (groups with 0 synced messages). Ask in small batches.
+        let mut info_map = serde_json::Map::new();
+        for chunk in raw_gids.chunks(20) {
+            if let Ok((part, _)) = fetch_group_profiles(s, chunk).await {
+                info_map.extend(part);
+            }
+        }
+        {
             for (clean_gid, orig_tid) in &gids {
                 if let Some(gval) = info_map
                     .get(clean_gid)
@@ -12090,6 +12098,84 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         crate::history_sync::record_sync_v2_partition_map(&noised_to_real);
     }
     partitions
+}
+
+/// `GET {profile}/api/gid/decrypt` (cmd 12054): global noised ids -> real uids.
+///
+/// Mirrors Zalo PC `getUidFromGlobalNoiseId` (`app.asar`): params are
+/// `{"globalUids": JSON.stringify([...])}` and `data` is a `{globalId: uid}` map that Zalo PC
+/// stores in its `_globalIdMap`. Requests 50 ids at a time.
+pub async fn decrypt_global_ids(
+    s: &Session,
+    global_ids: &[String],
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if s.login.is_none() {
+        return out;
+    }
+    for chunk in global_ids.chunks(50) {
+        let Ok(list) = serde_json::to_string(chunk) else {
+            continue;
+        };
+        let body = json!({ "globalUids": list });
+        let Ok(enc) = s.encoded_params(&body) else {
+            continue;
+        };
+        let url = format!(
+            "{}/api/gid/decrypt?{}&params={enc}",
+            s.domains.profile,
+            s.common_params()
+        );
+        let Ok(resp) = s.get(&url).await else {
+            continue;
+        };
+        let mut dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+        if let Some(d_str) = dec.get("data").and_then(Value::as_str) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(d_str.trim()) {
+                dec["data"] = parsed;
+            }
+        }
+        let data = dec
+            .pointer("/data/data")
+            .filter(|v| v.is_object())
+            .or_else(|| dec.get("data"));
+        if let Some(map) = data.and_then(Value::as_object) {
+            for (gid, v) in map {
+                let uid = v
+                    .as_str()
+                    .map(|x| x.trim().to_string())
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    .unwrap_or_default();
+                if !uid.is_empty() && uid != "0" && uid.bytes().all(|b| b.is_ascii_digit()) {
+                    out.insert(gid.trim().to_string(), uid);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Display names for uids via `/api/social/group/members` ([`get_mini_profiles`]), which also
+/// answers for non-friends (group members). Returns `uid -> name` for names found.
+pub async fn lookup_display_names(
+    s: &Session,
+    uids: &[String],
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for chunk in uids.chunks(50) {
+        let Ok(profiles) = get_mini_profiles(s, chunk).await else {
+            continue;
+        };
+        for (uid, p) in profiles {
+            let clean = uid.split('_').next().unwrap_or(&uid).trim().to_string();
+            if let Some(name) = pick_str(&p, &["displayName", "zaloName", "name", "display_name"])
+                .filter(|n| !n.trim().is_empty())
+            {
+                out.insert(clean, name);
+            }
+        }
+    }
+    out
 }
 
 /// Map phone-side noised sender ids (`profile.globalId`) of group members back to real uids.
