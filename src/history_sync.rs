@@ -399,6 +399,21 @@ enum V2Start {
 
 /// How long Zalo PC waits for the `cmd 590` ack (`shared-worker.js` `connectTimeout`).
 const V2_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Conversations per Sync V2 session. Zalo PC asks the phone for at most 30 conversations
+/// per `cmd 590`; one request carrying every local conversation (~300 partitions) is never
+/// acked by the server and the phone never sees it (#222, field logs).
+const V2_MAX_PARTITIONS_PER_SESSION: usize = 30;
+/// Wait for the server to ack a follow-up 590 before giving up on the remaining chunks.
+const V2_NEXT_CHUNK_START_WAIT: Duration = Duration::from_secs(10);
+
+/// Split partitions into per-session chunks, newest conversations first (input order).
+fn sync_v2_partition_chunks(partitions: &[String]) -> Vec<Vec<String>> {
+    partitions
+        .chunks(V2_MAX_PARTITIONS_PER_SESSION)
+        .map(<[String]>::to_vec)
+        .collect()
+}
+
 /// How long to wait for the phone's first reply once the server acked `cmd 590`. The user
 /// may need to unlock the phone and open Zalo, so 5–10s is far too short (#236).
 const V2_PHONE_REPLY_WAIT: Duration = Duration::from_secs(75);
@@ -578,11 +593,22 @@ where
         );
         let partitions = chat::resolve_thread_partitions(s, threads).await;
         crate::logger::log_sync(&format!("Tìm được {} partitions cho sync", partitions.len()));
+        let v2_chunks = sync_v2_partition_chunks(&partitions);
+        let mut v2_chunk_idx = 0usize;
+        if v2_chunks.len() > 1 {
+            crate::logger::log_sync(&format!(
+                "Sync V2: chia {} partitions thành {} phiên (tối đa {} hội thoại/phiên)",
+                partitions.len(),
+                v2_chunks.len(),
+                V2_MAX_PARTITIONS_PER_SESSION
+            ));
+        }
+        let first_chunk: &[String] = v2_chunks.first().map_or(&[][..], Vec::as_slice);
 
         let mut v2_sync_id = None;
         let mut v2_acked = false;
         let mut v2_local_error: Option<String> = None;
-        match start_sync_v2_session(s, &partitions).await {
+        match start_sync_v2_session(s, first_chunk).await {
             V2Start::Sent { sync_id, acked } => {
                 v2_sync_id = Some(sync_id);
                 v2_acked = acked;
@@ -801,6 +827,71 @@ where
                     && v2_sync_id
                         .as_deref()
                         .is_none_or(|sid| pending_sync_v2_batch_count(sid) == 0);
+                if v2_done && v2_chunk_idx + 1 < v2_chunks.len() {
+                    // This chunk is in; release it (591 Success, acked) and ask for the next
+                    // 30 conversations. The phone already approved this device, so follow-up
+                    // sessions normally start without another tap.
+                    let _ = sync_v2_batch_lock().lock().await;
+                    release_sync_v2_session(v2_sync_id.as_deref(), crate::socket::SYNC_DISPOSE_SUCCESS)
+                        .await;
+                    v2_sync_id = None;
+                    v2_chunk_idx += 1;
+                    let imported_so_far = sync_v2_imported_count();
+                    on_progress(
+                        0.50 + 0.40 * (v2_chunk_idx as f32 / v2_chunks.len() as f32),
+                        format!(
+                            "📲 Đã nhập {imported_so_far} tin — đang lấy nhóm hội thoại {}/{} từ điện thoại…",
+                            v2_chunk_idx + 1,
+                            v2_chunks.len()
+                        ),
+                    );
+                    // Keep the running total; only clear per-session completion state.
+                    SYNC_V2_LAST_SEEN.store(false, Ordering::SeqCst);
+                    set_last_mobile_sync_status(None);
+                    tokio::time::sleep(V2_TO_V1_GAP).await;
+                    match tokio::time::timeout(
+                        V2_ACK_TIMEOUT + V2_NEXT_CHUNK_START_WAIT,
+                        start_sync_v2_session(s, &v2_chunks[v2_chunk_idx]),
+                    )
+                    .await
+                    {
+                        Ok(V2Start::Sent { sync_id: next, acked: true }) => {
+                            v2_sync_id = Some(next);
+                            finish_deadline = std::time::Instant::now() + PHONE_TRANSFER_IDLE_TIMEOUT;
+                            last_activity = (sync_v2_imported_count(), last_mobile_sync_status());
+                            continue;
+                        }
+                        Ok(V2Start::Sent { sync_id: next, acked: false }) => {
+                            crate::logger::log_sync(&format!(
+                                "Sync V2: phiên {}/{} không được ack — dừng, giữ dữ liệu đã nhập",
+                                v2_chunk_idx + 1,
+                                v2_chunks.len()
+                            ));
+                            release_sync_v2_session(Some(&next), crate::socket::SYNC_DISPOSE_OUTDATED)
+                                .await;
+                        }
+                        other => {
+                            let why = match other {
+                                Ok(V2Start::LocalError(e) | V2Start::RemoteError(e)) => e,
+                                _ => "hết thời gian mở phiên".to_string(),
+                            };
+                            crate::logger::log_sync(&format!(
+                                "Sync V2: không mở được phiên {}/{}: {why}",
+                                v2_chunk_idx + 1,
+                                v2_chunks.len()
+                            ));
+                        }
+                    }
+                    ok = true;
+                    let partial = format!(
+                        "✅ Đã đồng bộ {} tin từ {}/{} nhóm hội thoại. Bấm đồng bộ lại để lấy tiếp phần còn lại.",
+                        sync_v2_imported_count(),
+                        v2_chunk_idx,
+                        v2_chunks.len()
+                    );
+                    on_progress(0.95, partial);
+                    break;
+                }
                 if v2_done {
                     let done_msg = last_mobile_sync_status()
                         .filter(|s| s.contains("thành công"))
@@ -840,7 +931,7 @@ where
                             "🔄 Điện thoại thiếu gói khóa phiên (metadata) — đang tự động thử lại phiên đồng bộ…".to_string(),
                         );
                         if let V2Start::Sent { sync_id: new_sid, .. } =
-                            start_sync_v2_session(s, &partitions).await
+                            start_sync_v2_session(s, &v2_chunks[v2_chunk_idx.min(v2_chunks.len().saturating_sub(1))]).await
                         {
                             v2_sync_id = Some(new_sid);
                             finish_deadline = std::time::Instant::now() + Duration::from_secs(120);
@@ -860,8 +951,9 @@ where
                         break;
                     }
                 }
+                let more_v2_chunks = v2_sync_id.is_some() && v2_chunk_idx + 1 < v2_chunks.len();
                 if let Some(st) = last_mobile_sync_status().as_deref() {
-                    if st.contains("thành công") {
+                    if st.contains("thành công") && !more_v2_chunks {
                         ok = true;
                         on_progress(0.95, st.to_string());
                         if v2_sync_id.is_some() {
@@ -3662,5 +3754,22 @@ mod sync_robustness_tests {
         assert_eq!(mobile_temp_key_for("900000000000000002"), "tk-b");
         set_mobile_temp_key_for("900000000000000001", "");
         assert!(mobile_temp_key_for("900000000000000001").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sync_v2_chunk_tests {
+    use super::*;
+
+    #[test]
+    fn partitions_split_into_sessions_of_at_most_30_in_order() {
+        let parts: Vec<String> = (0..314).map(|i| format!("oneone/{i}")).collect();
+        let chunks = sync_v2_partition_chunks(&parts);
+        assert_eq!(chunks.len(), 11);
+        assert!(chunks.iter().all(|c| c.len() <= V2_MAX_PARTITIONS_PER_SESSION));
+        assert_eq!(chunks[0][0], "oneone/0");
+        assert_eq!(chunks[10].len(), 14);
+        assert_eq!(chunks.concat(), parts);
+        assert!(sync_v2_partition_chunks(&[]).is_empty());
     }
 }

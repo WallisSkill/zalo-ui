@@ -4338,7 +4338,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let mut body = match client
                                             .get(&fetch_url)
                                             .timeout(std::time::Duration::from_secs(12))
-                                            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                                            .header("Accept", "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8")
                                             .header("Referer", "https://chat.zalo.me/")
                                             .send()
                                             .await
@@ -4369,7 +4369,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             body = match client
                                                 .get(&url)
                                                 .timeout(std::time::Duration::from_secs(12))
-                                                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                                                .header("Accept", "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8")
                                                 .header("Referer", "https://chat.zalo.me/")
                                                 .send()
                                                 .await
@@ -4435,9 +4435,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             // Corrupt cache entry: drop it so the next request refetches.
                                             let _ = std::fs::remove_file(&cache_path);
                                         }
+                                        // Fresh network bytes that cannot be decoded will not decode on a
+                                        // retry either (unsupported format); stop the refetch loop. A bad
+                                        // cache entry was deleted above, so that case still retries once.
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                             key,
-                                            permanent: false,
+                                            permanent: from_network,
                                         });
                                         ctx_clone.request_repaint();
                                         return;
