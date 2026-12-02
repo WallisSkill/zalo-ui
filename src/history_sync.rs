@@ -409,6 +409,75 @@ const V2_NEXT_CHUNK_START_WAIT: Duration = Duration::from_secs(10);
 /// phone may flag `isLast` (or a partition error) before its real uploads arrive.
 const V2_FINISH_QUIET: Duration = Duration::from_secs(6);
 
+/// Tries to open a follow-up V2 session: the server sometimes stops acking `cmd 590` for a
+/// while after several sessions (#222).
+const V2_NEXT_CHUNK_ATTEMPTS: usize = 3;
+const V2_NEXT_CHUNK_RETRY_DELAY: Duration = Duration::from_secs(15);
+/// Conversations fully synced within this window are skipped by the next phone sync.
+const V2_DONE_PARTITION_TTL_SECS: i64 = 7 * 24 * 3600;
+
+fn done_partitions_path(uin: &str) -> Option<std::path::PathBuf> {
+    let uin = uin.trim();
+    if uin.is_empty() || !uin.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(crate::account_manager::account_dir(uin).join("sync_v2_done_partitions.json"))
+}
+
+fn load_done_partitions(uin: &str) -> std::collections::HashMap<String, i64> {
+    done_partitions_path(uin)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Remember that every conversation of a finished V2 session is synced, so an interrupted or
+/// repeated phone sync resumes with the conversations still missing.
+fn mark_sync_v2_partitions_done(uin: &str, partitions: &[String]) {
+    let Some(path) = done_partitions_path(uin) else {
+        return;
+    };
+    let now = crate::login::unix_now();
+    let mut done = load_done_partitions(uin);
+    done.retain(|_, ts| now - *ts < V2_DONE_PARTITION_TTL_SECS);
+    for p in partitions {
+        done.insert(p.clone(), now);
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(raw) = serde_json::to_string(&done) {
+        let _ = std::fs::write(path, raw);
+    }
+}
+
+/// Conversations not synced recently first; recently synced ones are dropped while any are
+/// still missing (all are synced again once everything is done).
+fn order_partitions_for_resume(uin: &str, partitions: Vec<String>) -> Vec<String> {
+    let done = load_done_partitions(uin);
+    let now = crate::login::unix_now();
+    let (pending, recent) = split_pending_partitions(partitions, |p| {
+        done.get(p).is_some_and(|ts| now - *ts < V2_DONE_PARTITION_TTL_SECS)
+    });
+    crate::logger::log_sync(&format!(
+        "Sync V2: {} hội thoại chưa đồng bộ, {} đã đồng bộ gần đây",
+        pending.len(),
+        recent.len()
+    ));
+    if pending.is_empty() {
+        recent
+    } else {
+        pending
+    }
+}
+
+fn split_pending_partitions(
+    partitions: Vec<String>,
+    recently_done: impl Fn(&str) -> bool,
+) -> (Vec<String>, Vec<String>) {
+    partitions.into_iter().partition(|p| !recently_done(p))
+}
+
 /// Split partitions into per-session chunks, newest conversations first (input order).
 fn sync_v2_partition_chunks(partitions: &[String]) -> Vec<Vec<String>> {
     partitions
@@ -748,6 +817,7 @@ where
         preload_global_id_map(&uin);
         let partitions = chat::resolve_thread_partitions(s, threads).await;
         crate::logger::log_sync(&format!("Tìm được {} partitions cho sync", partitions.len()));
+        let partitions = order_partitions_for_resume(&uin, partitions);
         let v2_chunks = sync_v2_partition_chunks(&partitions);
         let mut v2_chunk_idx = 0usize;
         if v2_chunks.len() > 1 {
@@ -983,6 +1053,7 @@ where
                 if v2_done && v2_chunk_idx + 1 < v2_chunks.len() {
                     // Chunk done: release it (591 Success) and request the next 30 conversations.
                     let _ = sync_v2_batch_lock().lock().await;
+                    mark_sync_v2_partitions_done(&uin, &v2_chunks[v2_chunk_idx]);
                     release_sync_v2_session(v2_sync_id.as_deref(), crate::socket::SYNC_DISPOSE_SUCCESS)
                         .await;
                     v2_sync_id = None;
@@ -999,43 +1070,67 @@ where
                     SYNC_V2_LAST_SEEN.store(false, Ordering::SeqCst);
                     set_last_mobile_sync_status(None);
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    match tokio::time::timeout(
-                        V2_ACK_TIMEOUT + V2_NEXT_CHUNK_START_WAIT,
-                        start_sync_v2_session(s, &v2_chunks[v2_chunk_idx]),
-                    )
-                    .await
-                    {
-                        Ok(V2Start::Sent { sync_id: next, acked: true }) => {
-                            v2_sync_id = Some(next);
-                            finish_deadline = std::time::Instant::now() + PHONE_TRANSFER_IDLE_TIMEOUT;
-                            last_activity = (sync_v2_imported_count(), last_mobile_sync_status());
-                            last_activity_at = std::time::Instant::now();
-                            continue;
+                    let mut next_open = None;
+                    for attempt in 0..V2_NEXT_CHUNK_ATTEMPTS {
+                        if attempt > 0 {
+                            on_progress(
+                                0.50 + 0.40 * (v2_chunk_idx as f32 / v2_chunks.len() as f32),
+                                format!(
+                                    "⏳ Máy chủ tạm chưa nhận phiên {}/{} — thử lại sau {} giây…",
+                                    v2_chunk_idx + 1,
+                                    v2_chunks.len(),
+                                    V2_NEXT_CHUNK_RETRY_DELAY.as_secs()
+                                ),
+                            );
+                            tokio::time::sleep(V2_NEXT_CHUNK_RETRY_DELAY).await;
+                            if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+                                break;
+                            }
                         }
-                        Ok(V2Start::Sent { sync_id: next, acked: false }) => {
-                            crate::logger::log_sync(&format!(
-                                "Sync V2: phiên {}/{} không được ack — dừng, giữ dữ liệu đã nhập",
-                                v2_chunk_idx + 1,
-                                v2_chunks.len()
-                            ));
-                            release_sync_v2_session(Some(&next), crate::socket::SYNC_DISPOSE_OUTDATED)
-                                .await;
+                        match tokio::time::timeout(
+                            V2_ACK_TIMEOUT + V2_NEXT_CHUNK_START_WAIT,
+                            start_sync_v2_session(s, &v2_chunks[v2_chunk_idx]),
+                        )
+                        .await
+                        {
+                            Ok(V2Start::Sent { sync_id: next, acked: true }) => {
+                                next_open = Some(next);
+                                break;
+                            }
+                            Ok(V2Start::Sent { sync_id: next, acked: false }) => {
+                                crate::logger::log_sync(&format!(
+                                    "Sync V2: phiên {}/{} không được ack (lần {})",
+                                    v2_chunk_idx + 1,
+                                    v2_chunks.len(),
+                                    attempt + 1
+                                ));
+                                release_sync_v2_session(Some(&next), crate::socket::SYNC_DISPOSE_OUTDATED)
+                                    .await;
+                            }
+                            other => {
+                                let why = match other {
+                                    Ok(V2Start::LocalError(e) | V2Start::RemoteError(e)) => e,
+                                    _ => "hết thời gian mở phiên".to_string(),
+                                };
+                                crate::logger::log_sync(&format!(
+                                    "Sync V2: không mở được phiên {}/{} (lần {}): {why}",
+                                    v2_chunk_idx + 1,
+                                    v2_chunks.len(),
+                                    attempt + 1
+                                ));
+                            }
                         }
-                        other => {
-                            let why = match other {
-                                Ok(V2Start::LocalError(e) | V2Start::RemoteError(e)) => e,
-                                _ => "hết thời gian mở phiên".to_string(),
-                            };
-                            crate::logger::log_sync(&format!(
-                                "Sync V2: không mở được phiên {}/{}: {why}",
-                                v2_chunk_idx + 1,
-                                v2_chunks.len()
-                            ));
-                        }
+                    }
+                    if let Some(next) = next_open {
+                        v2_sync_id = Some(next);
+                        finish_deadline = std::time::Instant::now() + PHONE_TRANSFER_IDLE_TIMEOUT;
+                        last_activity = (sync_v2_imported_count(), last_mobile_sync_status());
+                        last_activity_at = std::time::Instant::now();
+                        continue;
                     }
                     ok = true;
                     let partial = format!(
-                        "✅ Đã đồng bộ {} tin từ {}/{} nhóm hội thoại. Bấm đồng bộ lại để lấy tiếp phần còn lại.",
+                        "✅ Đã đồng bộ {} tin từ {}/{} nhóm hội thoại. Bấm đồng bộ lại để lấy tiếp phần còn lại (phần đã xong sẽ được bỏ qua).",
                         sync_v2_imported_count(),
                         v2_chunk_idx,
                         v2_chunks.len()
@@ -1044,6 +1139,9 @@ where
                     break;
                 }
                 if v2_done {
+                    if let Some(chunk) = v2_chunks.get(v2_chunk_idx) {
+                        mark_sync_v2_partitions_done(&uin, chunk);
+                    }
                     let done_msg = last_mobile_sync_status()
                         .filter(|s| s.contains("thành công"))
                         .unwrap_or_else(|| {
@@ -3948,5 +4046,13 @@ mod sync_v2_chunk_tests {
         assert_eq!(chunks[10].len(), 14);
         assert_eq!(chunks.concat(), parts);
         assert!(sync_v2_partition_chunks(&[]).is_empty());
+    }
+
+    #[test]
+    fn resume_puts_missing_partitions_first_and_keeps_order() {
+        let parts: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let (pending, recent) = split_pending_partitions(parts, |p| p == "a" || p == "c");
+        assert_eq!(pending, vec!["b".to_string(), "d".to_string()]);
+        assert_eq!(recent, vec!["a".to_string(), "c".to_string()]);
     }
 }
