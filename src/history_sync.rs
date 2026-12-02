@@ -703,8 +703,8 @@ pub(crate) async fn resolve_noised_group_senders(s: &Session, uin: &str) -> Resu
             .filter(|u| !checked.contains(*u))
             .cloned()
             .collect();
-        let found = if to_ask.is_empty() {
-            std::collections::HashMap::new()
+        let (found, answered) = if to_ask.is_empty() {
+            Default::default()
         } else {
             chat::lookup_display_names(s, &to_ask).await
         };
@@ -714,8 +714,10 @@ pub(crate) async fn resolve_noised_group_senders(s: &Session, uin: &str) -> Resu
             to_ask.len(),
             found.len()
         ));
+        // Only cache "no name" for uids the server answered; refused batches are asked again.
         let record: Vec<(String, String)> = to_ask
             .iter()
+            .filter(|u| answered.contains(*u))
             .map(|u| (u.clone(), found.get(u).cloned().unwrap_or_default()))
             .collect();
         names.extend(found);

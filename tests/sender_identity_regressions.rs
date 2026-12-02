@@ -72,3 +72,31 @@ fn lookup_caches_round_trip_and_expire_negative_results() {
     );
     assert!(store.cached_sender_names(1_001).unwrap().is_empty());
 }
+
+#[test]
+fn senders_without_a_profile_show_as_zalo_user_not_a_number() {
+    use zalo_rust::store::display_sender;
+    assert_eq!(display_sender("Lan", "7244997401371076937", false), "Lan");
+    assert_eq!(display_sender("", "7244997401371076937", false), "Người dùng Zalo");
+    // Own messages and non-uid ids keep the stored id.
+    assert_eq!(display_sender("", "7244997401371076937", true), "7244997401371076937");
+    assert_eq!(display_sender("", "Quang Huy", false), "Quang Huy");
+}
+
+#[test]
+fn legacy_negative_name_cache_is_dropped_once() {
+    let mut store = MessageStore::open(":memory:").unwrap();
+    store.save_sender_names(&[("1".into(), String::new()), ("2".into(), "An".into())], 10).unwrap();
+    // First save above already ran the one-time cleanup; a new negative entry now persists.
+    store.save_sender_names(&[("3".into(), String::new())], 10).unwrap();
+    let mut cached = store.cached_sender_names(0).unwrap();
+    cached.sort();
+    assert_eq!(
+        cached,
+        vec![
+            ("1".to_string(), String::new()),
+            ("2".to_string(), "An".to_string()),
+            ("3".to_string(), String::new())
+        ]
+    );
+}

@@ -185,6 +185,19 @@ pub struct MessageStore {
 /// Returns the database path scoped to the active account UIN.
 /// If `uin` is a safe UIN: `accounts/<uin>_history.db`.
 /// Otherwise falls back to `zalo_history.db`.
+/// Label for a stored message's sender: the stored name, else "Người dùng Zalo" for an
+/// incoming numeric uid with no public profile (what Zalo PC shows), else the raw id.
+pub fn display_sender(name: &str, sender_id: &str, is_outgoing: bool) -> String {
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    let looks_like_uid = sender_id.len() >= 12 && sender_id.bytes().all(|b| b.is_ascii_digit());
+    if !is_outgoing && looks_like_uid {
+        return "Người dùng Zalo".to_string();
+    }
+    sender_id.to_string()
+}
+
 pub fn db_path_for_account(uin: &str) -> String {
     if !crate::account_manager::is_safe_uin(uin) {
         "zalo_history.db".to_string()
@@ -1439,14 +1452,25 @@ impl MessageStore {
     }
 
     /// Lazily create the sender lookup caches and the `sender_id` index the remap/fill
-    /// updates need (without it each per-sender UPDATE scanned every message).
+    /// updates need (without it each per-sender UPDATE scanned every message). Negative name
+    /// results cached before rate-limit refusals were told apart are dropped once.
     fn ensure_sender_cache_tables(&self) -> Result<()> {
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sync_global_ids (\
-                 global_id TEXT PRIMARY KEY, uid TEXT NOT NULL);\
-             CREATE TABLE IF NOT EXISTS sender_names (\
-                 uid TEXT PRIMARY KEY, name TEXT NOT NULL, checked_at INTEGER NOT NULL);             CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender_id);",
+            "CREATE TABLE IF NOT EXISTS sync_global_ids (                 global_id TEXT PRIMARY KEY, uid TEXT NOT NULL);             CREATE TABLE IF NOT EXISTS sender_names (                 uid TEXT PRIMARY KEY, name TEXT NOT NULL, checked_at INTEGER NOT NULL);             CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender_id);",
         )?;
+        let migrated: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sender_names_v2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if migrated == 0 {
+            self.conn.execute_batch(
+                "DELETE FROM sender_names WHERE name = '';                 CREATE TABLE IF NOT EXISTS sender_names_v2 (done INTEGER);",
+            )?;
+        }
         Ok(())
     }
 
@@ -2234,11 +2258,7 @@ impl MessageStore {
                     if is_tombstone {
                         let cm = ChatMessage {
                             id: sm.msg_id,
-                            sender: if !sm.sender_name.is_empty() {
-                                sm.sender_name
-                            } else {
-                                sm.sender_id
-                            },
+                            sender: display_sender(&sm.sender_name, &sm.sender_id, sm.is_outgoing),
                             text: sm.text,
                             time: if sm.ts > 0 {
                                 crate::clock::message_time(sm.ts)
@@ -2421,11 +2441,7 @@ impl MessageStore {
                 }
                 let cm = ChatMessage {
                     id: sm.msg_id,
-                    sender: if !sm.sender_name.is_empty() {
-                        sm.sender_name
-                    } else {
-                        sm.sender_id
-                    },
+                    sender: display_sender(&sm.sender_name, &sm.sender_id, sm.is_outgoing),
                     text: final_text,
                     time,
                     is_outgoing: sm.is_outgoing,

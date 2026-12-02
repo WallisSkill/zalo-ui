@@ -7300,6 +7300,14 @@ pub async fn get_mini_profiles(
             resp["data"] = parsed;
         }
     }
+    // A refusal (e.g. 221 "Vượt quá số request cho phép") is an error, not "no profiles".
+    if let Some(code) = resp
+        .get("error_code")
+        .and_then(Value::as_i64)
+        .filter(|c| *c != 0)
+    {
+        anyhow::bail!("group/members error_code={code}");
+    }
     if let Some(profiles) = resp
         .pointer("/data/profiles")
         .or_else(|| resp.pointer("/data/data/profiles"))
@@ -12103,6 +12111,8 @@ const SENDER_LOOKUP_CONCURRENCY: usize = 6;
 const GID_DECRYPT_BATCH: usize = 100;
 /// Uids per `/api/social/group/members` request: Zalo PC's `group_config.num_max_member_a_req`.
 const GROUP_MEMBERS_BATCH: usize = 300;
+/// Name lookups in flight; `group/members` answers 221 (rate limit) when hit harder.
+const NAME_LOOKUP_CONCURRENCY: usize = 3;
 
 /// `GET {profile}/api/gid/decrypt` (cmd 12054): global noised ids -> real uids.
 ///
@@ -12173,30 +12183,57 @@ async fn decrypt_global_ids_chunk(s: &Session, chunk: &[String]) -> Vec<(String,
 }
 
 /// Display names for uids via `/api/social/group/members` ([`get_mini_profiles`]), which also
-/// answers for non-friends (group members). Returns `uid -> name` for names found.
+/// answers for non-friends (group members).
+///
+/// Returns `(uid -> name, uids the server actually answered for)`. Batches the server refused
+/// (rate limit 221 and the like) are retried once after a pause and otherwise left out of the
+/// answered set, so callers never cache them as "no name".
 pub async fn lookup_display_names(
     s: &Session,
     uids: &[String],
-) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
+) -> (
+    std::collections::HashMap<String, String>,
+    std::collections::HashSet<String>,
+) {
+    let mut names = std::collections::HashMap::new();
+    let mut answered = std::collections::HashSet::new();
+    let mut failed: Vec<&[String]> = Vec::new();
     let chunks: Vec<&[String]> = uids.chunks(GROUP_MEMBERS_BATCH).collect();
-    for wave in chunks.chunks(SENDER_LOOKUP_CONCURRENCY) {
+    for wave in chunks.chunks(NAME_LOOKUP_CONCURRENCY) {
         let results =
             futures_util::future::join_all(wave.iter().map(|chunk| get_mini_profiles(s, chunk)))
                 .await;
-        for profiles in results.into_iter().flatten() {
-            for (uid, p) in profiles {
-                let clean = uid.split('_').next().unwrap_or(&uid).trim().to_string();
-                if let Some(name) =
-                    pick_str(&p, &["displayName", "zaloName", "name", "display_name"])
-                        .filter(|n| !n.trim().is_empty())
-                {
-                    out.insert(clean, name);
-                }
+        for (chunk, res) in wave.iter().zip(results) {
+            match res {
+                Ok(profiles) => collect_display_names(chunk, profiles, &mut names, &mut answered),
+                Err(_) => failed.push(chunk),
             }
         }
     }
-    out
+    for chunk in failed {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        if let Ok(profiles) = get_mini_profiles(s, chunk).await {
+            collect_display_names(chunk, profiles, &mut names, &mut answered);
+        }
+    }
+    (names, answered)
+}
+
+fn collect_display_names(
+    chunk: &[String],
+    profiles: serde_json::Map<String, Value>,
+    names: &mut std::collections::HashMap<String, String>,
+    answered: &mut std::collections::HashSet<String>,
+) {
+    answered.extend(chunk.iter().cloned());
+    for (uid, p) in profiles {
+        let clean = uid.split('_').next().unwrap_or(&uid).trim().to_string();
+        if let Some(name) = pick_str(&p, &["displayName", "zaloName", "name", "display_name"])
+            .filter(|n| !n.trim().is_empty())
+        {
+            names.insert(clean, name);
+        }
+    }
 }
 
 /// Map phone-side noised sender ids (`profile.globalId`) of group members back to real uids.
