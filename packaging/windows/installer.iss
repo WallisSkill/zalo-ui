@@ -6,7 +6,7 @@
 #define MyAppVersion "0.0.0"
 #endif
 #define MyAppPublisher "WiS"
-#define MyAppURL "https://github.com/ctdoteam1110/ctdozlite"
+#define MyAppURL "https://github.com/WallisSkill/zalo-ui"
 #define MyAppExeName "wiszalo.exe"
 
 [Setup]

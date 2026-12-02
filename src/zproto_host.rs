@@ -35,6 +35,9 @@ use sha2::{Digest, Sha256};
 use wasmtime::{Caller, Engine, Extern, Func, Instance, Linker, Memory, Module, Store, Val};
 
 static COMPILED_MODULE: Mutex<Option<([u8; 32], Module)>> = Mutex::new(None);
+/// Module resolved by [`ZprotoHost::load`]. Finding it may mean reading Zalo PC's ~170 MB
+/// `app.asar` and hashing the WASM, which used to happen for every Sync V2 batch.
+static RESOLVED_MODULE: Mutex<Option<Module>> = Mutex::new(None);
 
 // WASM location (same order as scripts/sync_v2_helper.js findWasm)
 
@@ -804,12 +807,24 @@ impl ZprotoHost {
     /// Returns a user-facing error when no Zalo PC / WASM is available, or when the
     /// module cannot be instantiated.
     pub fn load() -> Result<Self> {
-        if let Some(path) = find_wasm_path() {
-            return Self::load_from(&path);
+        let cached = RESOLVED_MODULE.lock().ok().and_then(|g| g.clone());
+        if let Some(module) = cached {
+            return Self::instantiate(&module);
         }
-        if let Some((origin, bytes)) = find_wasm_in_zalo_asar() {
+        let bytes = if let Some(path) = find_wasm_path() {
+            Some(std::fs::read(path)?)
+        } else if let Some((origin, bytes)) = find_wasm_in_zalo_asar() {
             crate::logger::log_sync(&format!("libzproto WASM từ {origin}"));
-            return Self::load_from_bytes(&bytes);
+            Some(bytes)
+        } else {
+            None
+        };
+        if let Some(bytes) = bytes {
+            let module = Self::compile(&bytes)?;
+            if let Ok(mut g) = RESOLVED_MODULE.lock() {
+                *g = Some(module.clone());
+            }
+            return Self::instantiate(&module);
         }
         let data_hint = std::env::current_dir()
             .map(|d| d.join(WASM_DATA_SUBDIR).display().to_string())
@@ -833,6 +848,11 @@ impl ZprotoHost {
     /// # Errors
     /// Returns an error when the bytes are not a compatible libzproto module.
     pub fn load_from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::instantiate(&Self::compile(bytes)?)
+    }
+
+    /// Compile (or fetch from the digest-keyed cache) the libzproto module.
+    fn compile(bytes: &[u8]) -> Result<Module> {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let module = {
             let mut cache = COMPILED_MODULE
@@ -847,10 +867,15 @@ impl ZprotoHost {
                 }
             }
         };
+        Ok(module)
+    }
+
+    /// Instantiate a fresh host (own store and memory) from a compiled module.
+    fn instantiate(module: &Module) -> Result<Self> {
         let mut linker = Linker::<HostState>::new(&ENGINE);
         add_imports(&mut linker)?;
         let mut store = Store::new(&ENGINE, HostState::new());
-        let instance = linker.instantiate(&mut store, &module)?;
+        let instance = linker.instantiate(&mut store, module)?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| anyhow!("wasm has no memory export"))?;

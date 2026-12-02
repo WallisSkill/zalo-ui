@@ -931,7 +931,8 @@ where
                     // Keep the running total; only clear per-session completion state.
                     SYNC_V2_LAST_SEEN.store(false, Ordering::SeqCst);
                     set_last_mobile_sync_status(None);
-                    tokio::time::sleep(V2_TO_V1_GAP).await;
+                    // The 591 above is already acked; a short pause is enough between chunks.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                     match tokio::time::timeout(
                         V2_ACK_TIMEOUT + V2_NEXT_CHUNK_START_WAIT,
                         start_sync_v2_session(s, &v2_chunks[v2_chunk_idx]),
@@ -3629,6 +3630,19 @@ pub async fn import_sync_v2_messages(s: &Session, url: &str, is_last: bool) -> R
     import_sync_v2_messages_inner(s, url, None, is_last).await
 }
 
+/// Whether the thread cache should be refreshed now (at most once every 5 s during a sync).
+fn sync_v2_cache_refresh_due() -> bool {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return true;
+    };
+    let due = last.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+    if due {
+        *last = Some(std::time::Instant::now());
+    }
+    due
+}
+
 pub(crate) async fn import_sync_v2_messages_inner(
     s: &Session,
     url: &str,
@@ -3686,7 +3700,11 @@ pub(crate) async fn import_sync_v2_messages_inner(
     let mut store = crate::store::MessageStore::open(&db_path)?;
     let my_name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_else(|| "Tôi".into());
     let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
+    let threads_before = cached_threads.len();
 
+    // One transaction per batch: ~2000 single-row autocommits per batch were a large part of
+    // the per-batch cost. Upsert errors are already ignored per row, so COMMIT is safe.
+    let _ = store.conn.execute_batch("BEGIN");
     let mut imported = 0;
     for part in partitions {
         let part_msg_count = part.messages.len();
@@ -3767,8 +3785,15 @@ pub(crate) async fn import_sync_v2_messages_inner(
         ));
     }
 
-    let _ = store.hydrate_threads(&mut cached_threads, 50);
-    crate::chat::save_threads_cache_for(&uin, &cached_threads);
+    let _ = store.conn.execute_batch("COMMIT");
+
+    // Re-hydrating every thread and rewriting the thread cache after each batch dominated large
+    // syncs; do it when a thread was added, on the last batch, or at most every few seconds.
+    let new_threads = cached_threads.len() != threads_before;
+    if new_threads || is_last || sync_v2_cache_refresh_due() {
+        let _ = store.hydrate_threads(&mut cached_threads, 50);
+        crate::chat::save_threads_cache_for(&uin, &cached_threads);
+    }
 
     // Không xoá `SYNC_V2_SESSIONS` ngay tại `is_last == true` vì các gói upload
     // song song có thể tới trễ hơn gói `isLast=1` vài trăm ms; việc dọn session

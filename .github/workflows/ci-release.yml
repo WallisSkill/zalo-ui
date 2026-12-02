@@ -49,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(cargo metadata --locked --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "ctdozlite") | .version')
+            | jq -r '.packages[] | select(.name == "wiszalo") | .version')
           test -n "$version"
 
           if [[ -n "${INPUT_VERSION:-}" ]]; then
@@ -125,11 +125,11 @@ jobs:
       - name: Package .deb (Debian / Ubuntu 22.04+ / Linux Mint / Kali / Pop!_OS / Zorin)
         run: |
           mkdir -p dist pkg_deb/DEBIAN pkg_deb/usr/bin pkg_deb/usr/share/applications pkg_deb/usr/share/icons/hicolor/256x256/apps
-          cp target/release/wiszalo pkg_deb/usr/bin/ctdozlite
-          cp packaging/linux/ctdozlite.desktop pkg_deb/usr/share/applications/ctdozlite.desktop
-          cp src/assets/app_icon.png pkg_deb/usr/share/icons/hicolor/256x256/apps/ctdozlite.png
+          cp target/release/wiszalo pkg_deb/usr/bin/wiszalo
+          cp packaging/linux/wiszalo.desktop pkg_deb/usr/share/applications/wiszalo.desktop
+          cp src/assets/app_icon.png pkg_deb/usr/share/icons/hicolor/256x256/apps/wiszalo.png
           cat > pkg_deb/DEBIAN/control << EOF
-          Package: ctdozlite
+          Package: wiszalo
           Version: ${VERSION}
           Section: net
           Priority: optional
@@ -139,17 +139,17 @@ jobs:
           Maintainer: TIPC1110 <tienichpc1110@gmail.com>
           Description: Lightweight native Zalo PC client written in Rust
           EOF
-          dpkg-deb --build --root-owner-group pkg_deb "dist/ctdozlite_${VERSION}_amd64.deb"
+          dpkg-deb --build --root-owner-group pkg_deb "dist/wiszalo_${VERSION}_amd64.deb"
       - name: Package .rpm (Fedora / RHEL / Rocky / AlmaLinux / CentOS / openSUSE)
         run: |
           mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-          cat > rpmbuild/SPECS/ctdozlite.spec << 'EOF'
-          Name:           ctdozlite
+          cat > rpmbuild/SPECS/wiszalo.spec << 'EOF'
+          Name:           wiszalo
           Version:        @VERSION@
           Release:        1
           Summary:        Native Zalo Desktop Client written in Rust
           License:        MIT OR Apache-2.0
-          URL:            https://github.com/ctdoteam1110/ctdozlite
+          URL:            https://github.com/WallisSkill/zalo-ui
           BuildArch:      x86_64
           AutoReqProv:    no
           Requires:       alsa-lib, libX11, libxcb, libxkbcommon
@@ -161,57 +161,57 @@ jobs:
           mkdir -p %{buildroot}/usr/bin
           mkdir -p %{buildroot}/usr/share/applications
           mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps
-          install -m 755 %{_topdir}/../target/release/wiszalo %{buildroot}/usr/bin/ctdozlite
-          install -m 644 %{_topdir}/../packaging/linux/ctdozlite.desktop %{buildroot}/usr/share/applications/ctdozlite.desktop
-          install -m 644 %{_topdir}/../src/assets/app_icon.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/ctdozlite.png
+          install -m 755 %{_topdir}/../target/release/wiszalo %{buildroot}/usr/bin/wiszalo
+          install -m 644 %{_topdir}/../packaging/linux/wiszalo.desktop %{buildroot}/usr/share/applications/wiszalo.desktop
+          install -m 644 %{_topdir}/../src/assets/app_icon.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/wiszalo.png
 
           %files
-          /usr/bin/ctdozlite
-          /usr/share/applications/ctdozlite.desktop
-          /usr/share/icons/hicolor/256x256/apps/ctdozlite.png
+          /usr/bin/wiszalo
+          /usr/share/applications/wiszalo.desktop
+          /usr/share/icons/hicolor/256x256/apps/wiszalo.png
           EOF
-          sed -i "s/@VERSION@/${VERSION}/" rpmbuild/SPECS/ctdozlite.spec
-          rpmbuild --define "_topdir $(pwd)/rpmbuild" -bb rpmbuild/SPECS/ctdozlite.spec
-          cp rpmbuild/RPMS/x86_64/*.rpm "dist/ctdozlite-${VERSION}-1.x86_64.rpm"
+          sed -i "s/@VERSION@/${VERSION}/" rpmbuild/SPECS/wiszalo.spec
+          rpmbuild --define "_topdir $(pwd)/rpmbuild" -bb rpmbuild/SPECS/wiszalo.spec
+          cp rpmbuild/RPMS/x86_64/*.rpm "dist/wiszalo-${VERSION}-1.x86_64.rpm"
       - name: Package .AppImage (Universal single-file executable for all Linux distros)
         run: |
           mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
-          cp target/release/wiszalo AppDir/usr/bin/ctdozlite
-          cp packaging/linux/ctdozlite.desktop AppDir/ctdozlite.desktop
-          cp packaging/linux/ctdozlite.desktop AppDir/usr/share/applications/ctdozlite.desktop
-          cp src/assets/app_icon.png AppDir/ctdozlite.png
+          cp target/release/wiszalo AppDir/usr/bin/wiszalo
+          cp packaging/linux/wiszalo.desktop AppDir/wiszalo.desktop
+          cp packaging/linux/wiszalo.desktop AppDir/usr/share/applications/wiszalo.desktop
+          cp src/assets/app_icon.png AppDir/wiszalo.png
           cp src/assets/app_icon.png AppDir/.DirIcon
-          cp src/assets/app_icon.png AppDir/usr/share/icons/hicolor/256x256/apps/ctdozlite.png
+          cp src/assets/app_icon.png AppDir/usr/share/icons/hicolor/256x256/apps/wiszalo.png
           cat > AppDir/AppRun << 'EOF'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "${0}")")"
           export PATH="${HERE}/usr/bin:${PATH}"
           if [ $# -eq 0 ]; then
-              exec "${HERE}/usr/bin/ctdozlite" --gui
+              exec "${HERE}/usr/bin/wiszalo" --gui
           else
-              exec "${HERE}/usr/bin/ctdozlite" "$@"
+              exec "${HERE}/usr/bin/wiszalo" "$@"
           fi
           EOF
           chmod +x AppDir/AppRun
           curl -fsSL -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
           chmod +x appimagetool
-          ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir "dist/ctdozlite-${VERSION}-x86_64.AppImage"
-          chmod +x "dist/ctdozlite-${VERSION}-x86_64.AppImage"
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir "dist/wiszalo-${VERSION}-x86_64.AppImage"
+          chmod +x "dist/wiszalo-${VERSION}-x86_64.AppImage"
       - name: Package portable .tar.gz with universal install.sh (Arch / Manjaro / Gentoo / Void / any Linux)
         run: |
-          STAGE="ctdozlite-${VERSION}-linux-x86_64"
+          STAGE="wiszalo-${VERSION}-linux-x86_64"
           mkdir -p "$STAGE"
-          cp target/release/wiszalo "$STAGE/ctdozlite"
+          cp target/release/wiszalo "$STAGE/wiszalo"
           cp packaging/linux/install.sh "$STAGE/install.sh"
           cp packaging/linux/uninstall.sh "$STAGE/uninstall.sh"
-          cp packaging/linux/ctdozlite.desktop "$STAGE/ctdozlite.desktop"
-          cp src/assets/app_icon.png "$STAGE/ctdozlite.png"
+          cp packaging/linux/wiszalo.desktop "$STAGE/wiszalo.desktop"
+          cp src/assets/app_icon.png "$STAGE/wiszalo.png"
           cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
-          chmod +x "$STAGE/ctdozlite" "$STAGE/install.sh" "$STAGE/uninstall.sh"
+          chmod +x "$STAGE/wiszalo" "$STAGE/install.sh" "$STAGE/uninstall.sh"
           tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
       - uses: actions/upload-artifact@v4
         with:
-          name: ctdozlite-linux-packages
+          name: wiszalo-linux-packages
           path: dist/*
 
   # 2. Legacy Linux build on Debian 11 Bullseye (glibc 2.31) for older distros (Ubuntu 20.04, Debian 11, Mint 20, RHEL/Rocky 8.x/9.x)
@@ -245,11 +245,11 @@ jobs:
           strip target/release/wiszalo
           chmod +x packaging/linux/install.sh packaging/linux/uninstall.sh
           mkdir -p dist pkg_deb/DEBIAN pkg_deb/usr/bin pkg_deb/usr/share/applications pkg_deb/usr/share/icons/hicolor/256x256/apps
-          cp target/release/wiszalo pkg_deb/usr/bin/ctdozlite
-          cp packaging/linux/ctdozlite.desktop pkg_deb/usr/share/applications/ctdozlite.desktop
-          cp src/assets/app_icon.png pkg_deb/usr/share/icons/hicolor/256x256/apps/ctdozlite.png
+          cp target/release/wiszalo pkg_deb/usr/bin/wiszalo
+          cp packaging/linux/wiszalo.desktop pkg_deb/usr/share/applications/wiszalo.desktop
+          cp src/assets/app_icon.png pkg_deb/usr/share/icons/hicolor/256x256/apps/wiszalo.png
           cat > pkg_deb/DEBIAN/control << EOF
-          Package: ctdozlite
+          Package: wiszalo
           Version: ${VERSION}
           Section: net
           Priority: optional
@@ -259,21 +259,21 @@ jobs:
           Maintainer: TIPC1110 <tienichpc1110@gmail.com>
           Description: Lightweight native Zalo PC client written in Rust (glibc 2.31+ compatible)
           EOF
-          dpkg-deb --build --root-owner-group pkg_deb "dist/ctdozlite_${VERSION}_legacy_glibc2.31_amd64.deb"
+          dpkg-deb --build --root-owner-group pkg_deb "dist/wiszalo_${VERSION}_legacy_glibc2.31_amd64.deb"
 
-          STAGE="ctdozlite-${VERSION}-linux-x86_64-legacy-glibc2.31"
+          STAGE="wiszalo-${VERSION}-linux-x86_64-legacy-glibc2.31"
           mkdir -p "$STAGE"
-          cp target/release/wiszalo "$STAGE/ctdozlite"
+          cp target/release/wiszalo "$STAGE/wiszalo"
           cp packaging/linux/install.sh "$STAGE/install.sh"
           cp packaging/linux/uninstall.sh "$STAGE/uninstall.sh"
-          cp packaging/linux/ctdozlite.desktop "$STAGE/ctdozlite.desktop"
-          cp src/assets/app_icon.png "$STAGE/ctdozlite.png"
+          cp packaging/linux/wiszalo.desktop "$STAGE/wiszalo.desktop"
+          cp src/assets/app_icon.png "$STAGE/wiszalo.png"
           cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
-          chmod +x "$STAGE/ctdozlite" "$STAGE/install.sh" "$STAGE/uninstall.sh"
+          chmod +x "$STAGE/wiszalo" "$STAGE/install.sh" "$STAGE/uninstall.sh"
           tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
       - uses: actions/upload-artifact@v4
         with:
-          name: ctdozlite-linux-legacy
+          name: wiszalo-linux-legacy
           path: dist/*
 
   windows-exe:
@@ -296,13 +296,13 @@ jobs:
         run: |
           cargo build --release --locked --bin wiszalo
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\ctdozlite.exe "dist\ctdozlite-$($env:VERSION)-portable-windows-x86_64.exe"
-          Compress-Archive -Path "dist\ctdozlite-$($env:VERSION)-portable-windows-x86_64.exe","README.md","LICENSE-MIT","LICENSE-APACHE" -DestinationPath "dist\ctdozlite-$($env:VERSION)-portable-windows-x86_64.zip" -Force
+          Copy-Item target\release\wiszalo.exe "dist\wiszalo-$($env:VERSION)-portable-windows-x86_64.exe"
+          Compress-Archive -Path "dist\wiszalo-$($env:VERSION)-portable-windows-x86_64.exe","README.md","LICENSE-MIT","LICENSE-APACHE" -DestinationPath "dist\wiszalo-$($env:VERSION)-portable-windows-x86_64.zip" -Force
           iscc "/DMyAppVersion=$($env:VERSION)" packaging\windows\installer.iss
-          Move-Item dist\ctdozlite-setup-windows-x86_64.exe "dist\ctdozlite-$($env:VERSION)-setup-windows-x86_64.exe" -Force
+          Move-Item dist\wiszalo-setup-windows-x86_64.exe "dist\wiszalo-$($env:VERSION)-setup-windows-x86_64.exe" -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: ctdozlite-windows-exe
+          name: wiszalo-windows-exe
           path: |
             dist/*.exe
             dist/*.zip
@@ -379,29 +379,29 @@ jobs:
             local vol_name="$3"
             local stage_dir
             stage_dir="$(mktemp -d)"
-            mkdir -p "$stage_dir/ctdozlite.app/Contents/MacOS"
-            mkdir -p "$stage_dir/ctdozlite.app/Contents/Resources"
-            cp "$bin_path" "$stage_dir/ctdozlite.app/Contents/MacOS/ctdozlite"
-            chmod +x "$stage_dir/ctdozlite.app/Contents/MacOS/ctdozlite"
+            mkdir -p "$stage_dir/wiszalo.app/Contents/MacOS"
+            mkdir -p "$stage_dir/wiszalo.app/Contents/Resources"
+            cp "$bin_path" "$stage_dir/wiszalo.app/Contents/MacOS/wiszalo"
+            chmod +x "$stage_dir/wiszalo.app/Contents/MacOS/wiszalo"
             case "$bin_path" in
               target/aarch64-*) swift_targets="arm64-apple-macosx11.0" ;;
               target/x86_64-*) swift_targets="x86_64-apple-macosx11.0" ;;
               *) swift_targets="arm64-apple-macosx11.0,x86_64-apple-macosx11.0" ;;
             esac
             # Public builds deliberately omit externally licensed codec JS/WASM.
-            env -u HISTORY_CODEC_ASSETS SWIFT_TARGETS="$swift_targets" bash native/macos/build-native-helpers.sh "$stage_dir/ctdozlite.app"
+            env -u HISTORY_CODEC_ASSETS SWIFT_TARGETS="$swift_targets" bash native/macos/build-native-helpers.sh "$stage_dir/wiszalo.app"
             helper_arches="$(lipo -archs "$bin_path" | xargs | tr ' ' ',')"
-            python3 packaging/macos/validate-native-bundle.py "$stage_dir/ctdozlite.app" --arches "$helper_arches"
-            cp packaging/macos/Info.plist "$stage_dir/ctdozlite.app/Contents/Info.plist"
-            plutil -replace CFBundleShortVersionString -string "$VER" "$stage_dir/ctdozlite.app/Contents/Info.plist"
-            printf 'APPL????' > "$stage_dir/ctdozlite.app/Contents/PkgInfo"
+            python3 packaging/macos/validate-native-bundle.py "$stage_dir/wiszalo.app" --arches "$helper_arches"
+            cp packaging/macos/Info.plist "$stage_dir/wiszalo.app/Contents/Info.plist"
+            plutil -replace CFBundleShortVersionString -string "$VER" "$stage_dir/wiszalo.app/Contents/Info.plist"
+            printf 'APPL????' > "$stage_dir/wiszalo.app/Contents/PkgInfo"
             if [ -f build_icon/AppIcon.icns ]; then
-              cp build_icon/AppIcon.icns "$stage_dir/ctdozlite.app/Contents/Resources/AppIcon.icns"
+              cp build_icon/AppIcon.icns "$stage_dir/wiszalo.app/Contents/Resources/AppIcon.icns"
             fi
-            xattr -cr "$stage_dir/ctdozlite.app" || true
-            codesign --force --sign - "$stage_dir/ctdozlite.app/Contents/Helpers/DailyNotifier.app"
-            codesign --force --deep --sign - "$stage_dir/ctdozlite.app"
-            codesign --verify --deep --strict "$stage_dir/ctdozlite.app"
+            xattr -cr "$stage_dir/wiszalo.app" || true
+            codesign --force --sign - "$stage_dir/wiszalo.app/Contents/Helpers/DailyNotifier.app"
+            codesign --force --deep --sign - "$stage_dir/wiszalo.app"
+            codesign --verify --deep --strict "$stage_dir/wiszalo.app"
             ln -s /Applications "$stage_dir/Applications"
 
             for attempt in 1 2 3 4 5; do
@@ -416,14 +416,14 @@ jobs:
           }
 
           echo "=== [4/4] Packaging .dmg installers (Apple Silicon, Intel, Universal) ==="
-          package_dmg "target/aarch64-apple-darwin/release/wiszalo" "dist/ctdozlite-${VER}-macos-arm64.dmg" "ctdozlite (Apple Silicon)"
-          package_dmg "target/x86_64-apple-darwin/release/wiszalo" "dist/ctdozlite-${VER}-macos-x86_64.dmg" "ctdozlite (Intel)"
-          package_dmg "target/universal-apple-darwin/release/wiszalo" "dist/ctdozlite-${VER}-macos.dmg" "ctdozlite"
+          package_dmg "target/aarch64-apple-darwin/release/wiszalo" "dist/wiszalo-${VER}-macos-arm64.dmg" "WiS Zalo (Apple Silicon)"
+          package_dmg "target/x86_64-apple-darwin/release/wiszalo" "dist/wiszalo-${VER}-macos-x86_64.dmg" "WiS Zalo (Intel)"
+          package_dmg "target/universal-apple-darwin/release/wiszalo" "dist/wiszalo-${VER}-macos.dmg" "WiS Zalo"
           python3 tests/native_packaging.py
           ls -lh dist/*.dmg
       - uses: actions/upload-artifact@v4
         with:
-          name: ctdozlite-macos-dmg
+          name: wiszalo-macos-dmg
           path: dist/*.dmg
   release:
     name: Publish GitHub Release
@@ -456,7 +456,7 @@ jobs:
 
           ver = os.environ["VERSION"]
           tag = os.environ["TAG_NAME"]
-          repo = "https://github.com/ctdoteam1110/ctdozlite"
+          repo = "https://github.com/WallisSkill/zalo-ui"
           assets = []
           for line in Path("SHA256SUMS.txt").read_text().splitlines():
               parts = line.strip().split(None, 1)
@@ -489,7 +489,7 @@ jobs:
         run: |
           set -euo pipefail
           {
-            printf '%s\n\n' 'Xem [hướng dẫn cài đặt](https://github.com/ctdoteam1110/ctdozlite/blob/main/docs/CAI_DAT.md) và [tính năng & giới hạn](https://github.com/ctdoteam1110/ctdozlite/blob/main/docs/TINH_NANG.md).'
+            printf '%s\n\n' 'Xem [hướng dẫn cài đặt](https://github.com/WallisSkill/zalo-ui/blob/main/docs/CAI_DAT.md) và [tính năng & giới hạn](https://github.com/WallisSkill/zalo-ui/blob/main/docs/TINH_NANG.md).'
             awk -v version="$VERSION" '
               index($0, "## [" version "] - ") == 1 { found = 1; next }
               found && /^## / { exit }
@@ -501,7 +501,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag_name }}
-          name: ctdozlite ${{ needs.prepare.outputs.tag_name }}
+          name: WiS Zalo ${{ needs.prepare.outputs.tag_name }}
           files: release_assets/*
           generate_release_notes: true
           body_path: release-notes.md
