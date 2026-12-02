@@ -1662,6 +1662,12 @@ pub fn merge_thread_into(
             existing_msg.merge_reaction_metadata(&msg);
             merge_delivery_state(&mut existing_msg.delivery, msg.delivery);
             merge_reply_metadata(existing_msg, &msg);
+            if crate::history_sync::is_raw_sender_label(&existing_msg.sender)
+                && !msg.sender.is_empty()
+                && !crate::history_sync::is_raw_sender_label(&msg.sender)
+            {
+                existing_msg.sender = msg.sender.clone();
+            }
             if existing_msg.id.starts_with("out_")
                 && !msg.id.is_empty()
                 && !msg.id.starts_with("out_")

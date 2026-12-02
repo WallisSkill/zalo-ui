@@ -601,6 +601,40 @@ pub(crate) fn preload_global_id_map(uin: &str) {
     }
 }
 
+/// Whether a cached message's sender label is still a raw id (noised token or bare uid).
+pub(crate) fn is_raw_sender_label(sender: &str) -> bool {
+    let noised = (20..=40).contains(&sender.len())
+        && sender.bytes().any(|b| b.is_ascii_uppercase())
+        && sender.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let uid = sender.len() >= 12 && sender.bytes().all(|b| b.is_ascii_digit());
+    noised || uid
+}
+
+/// Rewrite sender labels in the saved thread list. Its messages were built when they were
+/// imported, so labels resolved later in the DB never reached them. Returns labels changed.
+pub(crate) fn refresh_cached_sender_labels(uin: &str) -> Result<usize> {
+    let store = crate::store::MessageStore::open(&crate::store::db_path_for_account(uin))?;
+    let mut threads = crate::chat::load_threads_cache_for(uin);
+    let mut changed = 0usize;
+    for t in &mut threads {
+        for m in &mut t.messages {
+            if m.is_outgoing || !is_raw_sender_label(&m.sender) {
+                continue;
+            }
+            if let Some(label) = store.current_sender_label(&t.id, &m.id, &m.sender) {
+                if label != m.sender {
+                    m.sender = label;
+                    changed += 1;
+                }
+            }
+        }
+    }
+    if changed > 0 {
+        crate::chat::save_threads_cache_for(uin, &threads);
+    }
+    Ok(changed)
+}
+
 /// Resolve Sync V2 noised sender ids to real uids (`/api/gid/decrypt`, falling back to the
 /// current group members) and fill missing sender names (`/api/social/group/members`), for
 /// rows stored by this and earlier syncs. Results are cached in the account DB so later runs
@@ -739,6 +773,9 @@ pub(crate) async fn resolve_noised_group_senders(s: &Session, uin: &str) -> Resu
         })
         .await??;
     }
+    let uin_owned = uin.to_string();
+    changed += tokio::task::spawn_blocking(move || refresh_cached_sender_labels(&uin_owned))
+        .await??;
     Ok(changed)
 }
 
@@ -4048,6 +4085,15 @@ mod sync_v2_chunk_tests {
         assert_eq!(chunks[10].len(), 14);
         assert_eq!(chunks.concat(), parts);
         assert!(sync_v2_partition_chunks(&[]).is_empty());
+    }
+
+    #[test]
+    fn raw_sender_labels_are_ids_not_names() {
+        assert!(is_raw_sender_label("H68T6S3LDGO4UTQG52DUGE195OET5S00"));
+        assert!(is_raw_sender_label("4350371896734770589"));
+        assert!(!is_raw_sender_label("Văn"));
+        assert!(!is_raw_sender_label("Quang Huy"));
+        assert!(!is_raw_sender_label("Người dùng Zalo"));
     }
 
     #[test]

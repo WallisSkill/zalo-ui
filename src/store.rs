@@ -1525,6 +1525,46 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Display label for a sender as stored now: by message id when the row exists, else by a
+    /// Sync V2 noised id or a uid (remembered mapping / any stored name / name cache).
+    pub fn current_sender_label(&self, thread_id: &str, msg_id: &str, sender: &str) -> Option<String> {
+        self.ensure_sender_cache_tables().ok()?;
+        if let Ok((sid, name, out)) = self.conn.query_row(
+            "SELECT sender_id, sender_name, is_outgoing FROM messages WHERE msg_id = ?1 AND thread_id = ?2",
+            params![msg_id, thread_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0)),
+        ) {
+            return Some(display_sender(&name, &sid, out));
+        }
+        let uid: String = self
+            .conn
+            .query_row(
+                "SELECT uid FROM sync_global_ids WHERE global_id = ?1",
+                params![sender],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| sender.to_string());
+        if !uid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let name: String = self
+            .conn
+            .query_row(
+                "SELECT sender_name FROM messages WHERE sender_id = ?1 AND sender_name <> '' LIMIT 1",
+                params![uid],
+                |r| r.get(0),
+            )
+            .or_else(|_| {
+                self.conn.query_row(
+                    "SELECT name FROM sender_names WHERE uid = ?1",
+                    params![uid],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap_or_default();
+        Some(display_sender(&name, &uid, false))
+    }
+
     /// Distinct sender ids that are still Sync V2 noised ids (upper-case/digit tokens; older
     /// imports stored plain display names such as "Quang Huy" in `sender_id`).
     pub fn noised_sender_ids(&self) -> Result<Vec<String>> {
