@@ -1438,13 +1438,14 @@ impl MessageStore {
         Ok(rows.filter_map(std::result::Result::ok).collect())
     }
 
-    /// Lazily create the sender lookup caches (no schema version bump: both are disposable).
+    /// Lazily create the sender lookup caches and the `sender_id` index the remap/fill
+    /// updates need (without it each per-sender UPDATE scanned every message).
     fn ensure_sender_cache_tables(&self) -> Result<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sync_global_ids (\
                  global_id TEXT PRIMARY KEY, uid TEXT NOT NULL);\
              CREATE TABLE IF NOT EXISTS sender_names (\
-                 uid TEXT PRIMARY KEY, name TEXT NOT NULL, checked_at INTEGER NOT NULL);",
+                 uid TEXT PRIMARY KEY, name TEXT NOT NULL, checked_at INTEGER NOT NULL);             CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender_id);",
         )?;
         Ok(())
     }
@@ -1523,6 +1524,7 @@ impl MessageStore {
 
     /// Fill empty sender names for the given uids. Returns rows changed.
     pub fn fill_sender_names(&mut self, names: &[(String, String)]) -> Result<usize> {
+        self.ensure_sender_cache_tables()?;
         let tx = self.conn.transaction()?;
         let mut changed = 0usize;
         {
@@ -1540,6 +1542,7 @@ impl MessageStore {
 
     /// Rewrite noised sender ids to real uids (and fill an empty sender name). Returns rows changed.
     pub fn remap_sender_ids(&mut self, map: &[(String, String, String)]) -> Result<usize> {
+        self.ensure_sender_cache_tables()?;
         let tx = self.conn.transaction()?;
         let mut changed = 0usize;
         {

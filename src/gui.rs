@@ -5651,8 +5651,18 @@ impl ZaloGuiApp {
                     ctx.request_repaint();
                 }
                 GuiEvent::HistoryReachedStart(tid) => {
+                    let empty_group = self
+                        .threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .is_some_and(|t| t.is_group && t.messages.is_empty());
                     self.history_reached_start.insert(tid);
-                    self.show_toast("Đã hiển thị toàn bộ lịch sử tin nhắn của cuộc trò chuyện này");
+                    // Zalo keeps no server history for ordinary groups; it only comes from the phone.
+                    self.show_toast(if empty_group {
+                        "Nhóm này chưa có tin trên máy. Vào Cài đặt → Đồng bộ tin nhắn → đồng bộ từ điện thoại để tải lịch sử nhóm."
+                    } else {
+                        "Đã hiển thị toàn bộ lịch sử tin nhắn của cuộc trò chuyện này"
+                    });
                 }
                 GuiEvent::GroupNoteLoaded { thread_id, uin, note, watch, error } => {
                     self.group_note_loading.remove(&thread_id);
