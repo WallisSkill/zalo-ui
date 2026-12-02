@@ -22,3 +22,21 @@
 - `src/audio.rs` — AudioHandle, device enumeration, pass-through.
 - `src/call.rs` — PureRustCallState.audio field; audio started on connect.
 - `src/bin/probe_audio.rs`, `src/bin/probe_call.rs` — dev diagnostics.
+
+## Audio pipeline changes for #160 / #170 / #206 (2026-12-03, unit tests only; **not tried on a live call**)
+Nothing on the wire changes: PT 112, `opus/16000/1`, 20 ms frames, 16 kHz RTP clock, same packet layout.
+- Encoder (`new_call_opus_encoder`): 32 kb/s VBR (libopus default for 16 kHz mono is ~19 kb/s), complexity 10,
+  voice signal, wideband cap, in-band FEC with 10 % expected loss. Opus packets are self-describing, so the peer needs
+  no signalling for this. Effect on perceived quality vs official Zalo is unmeasured.
+- Resampling: windowed-sinc polyphase resampler (`audio::SincResampler`) replaces nearest-neighbour decimation on the mic
+  path (no anti-alias filter; 8-24 kHz folded into the voice band) and zero-order hold on the speaker path.
+  Unit tests: 1 kHz passes with < 1 % RMS error, a 10 kHz tone at 48 kHz is removed when going to 16 kHz.
+- Receive: decode buffer 120 ms (the peer advertises `maxFT: 60`; the old 20 ms buffer rejected every 40/60 ms packet),
+  PLC for lost packets, FEC decode for the packet right before a gap, late/duplicate packets dropped (`OpusRx`).
+- Playout: bounded queue with 60 ms prebuffer, fade-out on underrun, trim at 300 ms (`audio::PlayoutQueue`); the old
+  output `Vec` was unbounded. Stats in `TXST` (`playout_underruns`, `playout_trims`, `playout_ms`, `opus_plc`, `opus_fec`).
+- Devices: any cpal sample format (was f32-only, and a failure ended the whole media loop including video); the mic is
+  reopened when the selection changes, when its stream errors (unplugged), or when it follows the system default and
+  the default changes; the speaker follows the default device the same way. Enumeration runs on a never-exiting
+  `audio-device-owner` thread: cpal's WASAPI enumerator lives in the COM apartment of the first thread that touches
+  cpal, and that used to be a short-lived scan or media thread (#170 stale device list).

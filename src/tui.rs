@@ -3175,7 +3175,7 @@ fn render_splash(f: &mut Frame, area: Rect, app: &TuiApp) {
     let para = Paragraph::new(rows)
         .block(
             Block::default()
-                .title(format!(" {} ctdozlite ", spinner_frame()))
+                .title(format!(" {} WiS Zalo ", spinner_frame()))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme::ACCENT)),
@@ -3252,7 +3252,7 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     let total_unread: usize = app.unread.values().sum();
     let mut header_spans = vec![
         Span::styled(
-            " ctdozlite ",
+            " WiS Zalo ",
             Style::default()
                 .fg(theme::ACCENT)
                 .add_modifier(Modifier::BOLD),
@@ -3516,7 +3516,7 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
             f.render_widget(brand, side_parts[2]);
         } else if brand_h >= 2 {
             let brand = Paragraph::new(Line::from(Span::styled(
-                " ctdozlite",
+                " WiS Zalo",
                 Style::default()
                     .fg(theme::MUTED)
                     .add_modifier(Modifier::BOLD),

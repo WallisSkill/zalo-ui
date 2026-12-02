@@ -27,10 +27,150 @@ fn run_async<F: std::future::Future<Output = Result<()>>>(fut: F) -> Result<()> 
     rt.block_on(fut)
 }
 
+/// Append one line to `crash.log` in the data folder (the working directory once
+/// `data_dir::initialize` ran), falling back to the temp dir when that is not writable.
+///
+/// A release Windows build has no console, so this file is the only trace of a
+/// launch that exits early (#198).
+/// Set once `data_dir::initialize` succeeded and the working directory is the data folder.
+static DATA_DIR_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn append_startup_log(line: &str) {
+    use std::io::Write;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let entry = format!("[{ts}] {line}\n");
+    let fallback = std::env::temp_dir().join("wiszalo-startup.log");
+    // Before the data folder is set up the working directory is wherever the user launched
+    // from; never drop a crash.log there (argument errors must leave no side effects).
+    let mut targets = Vec::with_capacity(2);
+    if DATA_DIR_READY.load(std::sync::atomic::Ordering::Acquire) {
+        targets.push(std::path::PathBuf::from("crash.log"));
+    }
+    targets.push(fallback);
+    for path in targets {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            if f.write_all(entry.as_bytes()).is_ok() {
+                return;
+            }
+        }
+    }
+}
+
+/// Tell the user why the GUI did not open. Release Windows builds have no console, so
+/// without a dialog an early exit looks like "the app starts and vanishes" (#198).
+fn show_startup_notice(text: &str) {
+    eprintln!("{text}");
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let body = wide(text);
+        let title = wide("WiS Zalo");
+        // SAFETY: both buffers are nul-terminated UTF-16 that outlive the modal call; a null
+        // owner window is allowed.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                body.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONWARNING,
+            )
+        };
+    }
+}
+
+/// Whether `args` select a terminal/CLI mode, where errors already reach a console.
+fn is_cli_mode(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--tui"
+                | "--qr"
+                | "--mcp"
+                | "--agent"
+                | "--tg-bridge"
+                | "--api-only"
+                | "--auth"
+                | "--check-update"
+                | "--version"
+                | "-V"
+                | "--print-data-dir"
+                | "--logout"
+        ) || a.starts_with("--phone")
+    })
+}
+
+/// Whether a `session.json` load error means the file itself is damaged (not merely absent
+/// or missing credentials), so it should be moved aside instead of retried every launch.
+fn is_corrupt_session_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<serde_json::Error>().is_some()
+        || err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
+}
+
+/// Move a damaged `session.json` aside (`session.json.corrupt-<ts>`) so the app starts at
+/// the login screen instead of failing on it at every launch (#198). Returns the log line.
+fn quarantine_corrupt_session(path: &str, err: &anyhow::Error) -> String {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = format!("{path}.corrupt-{ts}");
+    match std::fs::rename(path, &backup) {
+        Ok(()) => format!("STARTUP: {path} hỏng ({err}); đã sao lưu sang {backup}, cần đăng nhập lại"),
+        Err(e) => format!("STARTUP: {path} hỏng ({err}); không sao lưu được: {e}"),
+    }
+}
+
 fn main() -> Result<()> {
+    install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let res = run(&args);
+    if let Err(ref e) = res {
+        append_startup_log(&format!("STARTUP_ERR: {e:#}"));
+        if !is_cli_mode(&args) {
+            show_startup_notice(&format!(
+                "WiS Zalo không khởi động được:\n{e:#}\n\nChi tiết đã ghi vào crash.log."
+            ));
+        }
+    }
+    res
+}
+
+/// Record panics (message + backtrace) to `crash.log`; installed first so even a panic
+/// during data-folder setup leaves a trace.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bt = std::backtrace::Backtrace::force_capture();
+        let msg = format!("[{ts}] PANIC: {info}\n{bt}\n");
+        eprint!("{msg}");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("crash.log")
+        {
+            let _ = f.write_all(msg.as_bytes());
+        }
+    }));
+}
+
+fn run(args: &[String]) -> Result<()> {
+    let args: Vec<String> = args.to_vec();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("ctdozlite v{}", env!("CARGO_PKG_VERSION"));
+        println!("WiS Zalo v{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if args.iter().any(|a| a == "--check-update") {
@@ -80,27 +220,11 @@ fn main() -> Result<()> {
         });
     }
     let data_path = data_dir::initialize(&args)?;
+    DATA_DIR_READY.store(true, std::sync::atomic::Ordering::Release);
     if args.iter().any(|a| a == "--print-data-dir") {
         println!("{}", data_path.display());
         return Ok(());
     }
-    std::panic::set_hook(Box::new(|info| {
-        use std::io::Write;
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let bt = std::backtrace::Backtrace::force_capture();
-        let msg = format!("[{ts}] PANIC: {info}\n{bt}\n");
-        eprint!("{msg}");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("crash.log")
-        {
-            let _ = f.write_all(msg.as_bytes());
-        }
-    }));
     let dev_mode = args
         .iter()
         .any(|a| a == "--dev" || a == "-v" || a == "--verbose");
@@ -228,14 +352,33 @@ fn main() -> Result<()> {
                 }
             }
             Ok(single_instance::Acquired::AlreadyRunning) if !launches_gui => {
-                eprintln!("ctdozlite đang chạy: hãy thoát ứng dụng trước khi đăng xuất.");
+                eprintln!("WiS Zalo đang chạy: hãy thoát ứng dụng trước khi đăng xuất.");
                 return Ok(());
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
-                // This process exits right away, so the in-memory log would lose it.
-                match single_instance::notify_running(here) {
-                    Ok(()) => println!("ℹ️ ctdozlite đang chạy, đã mở lại cửa sổ hiện có."),
-                    Err(err) => eprintln!("ctdozlite: không gọi được cửa sổ đang chạy: {err}"),
+                // This process exits right away, so the in-memory log would lose it; a
+                // silent exit here is what #198 looked like, so failures are surfaced.
+                match single_instance::notify_running_confirmed(
+                    here,
+                    std::time::Duration::from_secs(5),
+                ) {
+                    Ok(single_instance::NotifyOutcome::Unresponsive) => {
+                        append_startup_log(
+                            "STARTUP: another ctdozlite process holds the lock but its UI did not respond",
+                        );
+                        show_startup_notice(
+                            "WiS Zalo đang chạy nhưng không phản hồi.\n\nHãy tắt tiến trình wiszalo.exe trong Task Manager rồi mở lại ứng dụng.",
+                        );
+                    }
+                    Ok(_) => println!("ℹ️ WiS Zalo đang chạy, đã mở lại cửa sổ hiện có."),
+                    Err(err) => {
+                        append_startup_log(&format!(
+                            "STARTUP: lock held but the running instance cannot be signalled: {err}"
+                        ));
+                        show_startup_notice(&format!(
+                            "WiS Zalo đang chạy nhưng không gọi được cửa sổ hiện có: {err}\n\nHãy tắt tiến trình wiszalo.exe trong Task Manager rồi mở lại ứng dụng."
+                        ));
+                    }
                 }
                 return Ok(());
             }
@@ -284,7 +427,15 @@ fn main() -> Result<()> {
 
     // Attempt to restore persistent session from disk
     let session_restored = if !force_logout {
-        if let Ok(_) = s.load_from_file("session.json") {
+        let loaded = s.load_from_file("session.json");
+        if let Err(ref e) = loaded {
+            // A damaged file must not break every launch: move it aside and start at login.
+            if is_corrupt_session_error(e) {
+                s.login = None;
+                append_startup_log(&quarantine_corrupt_session("session.json", e));
+            }
+        }
+        if loaded.is_ok() {
             if let Some(li) = &s.login {
                 let name = if li.display_name.is_empty() {
                     "Zalo User"
@@ -370,7 +521,7 @@ fn main() -> Result<()> {
     // Open the native GUI window IMMEDIATELY without blocking on network requests!
     // Background worker in `gui.rs` handles `get_server_info`, `get_friends`, and `poll_new_messages`.
     if launch_gui {
-        println!("🚀 Đang khởi chạy giao diện đồ họa ctdozlite (egui)…");
+        println!("🚀 Đang khởi chạy giao diện đồ họa WiS Zalo (egui)…");
         #[cfg(target_os = "windows")]
         if dev_mode {
             #[link(name = "kernel32")]
@@ -382,11 +533,11 @@ fn main() -> Result<()> {
             }
         }
         let mut viewport = eframe::egui::ViewportBuilder::default()
-            .with_app_id("ctdozlite")
+            .with_app_id("wiszalo")
             .with_decorations(false)
             .with_inner_size([1020.0, 700.0])
             .with_min_inner_size([480.0, 360.0])
-            .with_title("ctdozlite");
+            .with_title("WiS Zalo");
         if let Some(icon) = gui::load_app_icon() {
             viewport = viewport.with_icon(std::sync::Arc::new(icon));
         }
@@ -430,18 +581,8 @@ fn main() -> Result<()> {
         )
         .map_err(|e| anyhow::anyhow!("Không thể khởi chạy GUI: {e}"));
         if let Err(ref e) = res {
-            use std::io::Write;
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("crash.log")
-            {
-                let _ = writeln!(f, "[{ts}] EFRAME_EXIT_ERR: {e}");
-            }
+            // `main` also logs the returned error and shows the startup notice.
+            append_startup_log(&format!("EFRAME_EXIT_ERR: {e}"));
         }
         if res.is_ok() {
             std::process::exit(0);
@@ -609,6 +750,39 @@ fn main() -> Result<()> {
 
     Ok(())
     })
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_session_is_detected_and_moved_aside() {
+        let dir = std::env::temp_dir().join(format!("ctdz-startup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        let path_str = path.to_str().unwrap();
+        let mut s = Session::new(false, false, false).unwrap();
+
+        // Absent file: not corrupt, nothing to move.
+        let missing = s.load_from_file(path_str).unwrap_err();
+        assert!(!is_corrupt_session_error(&missing));
+
+        std::fs::write(&path, b"{\"imei\": \"truncated").unwrap();
+        let err = s.load_from_file(path_str).unwrap_err();
+        assert!(is_corrupt_session_error(&err));
+        let line = quarantine_corrupt_session(path_str, &err);
+        assert!(line.contains("corrupt-"), "{line}");
+        assert!(!path.exists(), "corrupt session must be moved aside");
+        let backups = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("session.json.corrupt-"))
+            .count();
+        assert_eq!(backups, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Command-line modes that decide whether this launch ends in the GUI.

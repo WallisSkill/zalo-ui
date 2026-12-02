@@ -115,7 +115,28 @@ pub(super) async fn handle_mobile_sync_controls(
         }
         match sync_ev {
             crate::chat::MobileSyncControlEvent::TransferAfterLogin { temp_key } => {
-                crate::history_sync::set_latest_mobile_temp_key(&temp_key);
+                crate::history_sync::set_mobile_temp_key_for(&uin, &temp_key);
+                crate::history_sync::log_temp_key_presence("nhận transfer_after_login", temp_key.len());
+                // Persist with the saved session so phone sync still works after a restart
+                // (#236). Disk I/O stays off the async executor.
+                let uin_persist = uin.clone();
+                let temp_key_persist = temp_key.clone();
+                let persisted = tokio::task::spawn_blocking(move || {
+                    crate::session::persist_mobile_temp_key(
+                        "session.json",
+                        &uin_persist,
+                        &temp_key_persist,
+                    )
+                })
+                .await;
+                match persisted {
+                    Ok(Ok(true)) => crate::logger::log_sync("đã lưu tempKey vào session.json"),
+                    Ok(Ok(false)) => crate::logger::log_sync(
+                        "chưa lưu được tempKey: session.json chưa có hoặc thuộc tài khoản khác",
+                    ),
+                    Ok(Err(e)) => crate::logger::log_sync(&format!("lưu tempKey FAIL: {e}")),
+                    Err(e) => crate::logger::log_sync(&format!("lưu tempKey FAIL: {e}")),
+                }
                 if trigger_sync_on_login {
                     let known = crate::chat::load_threads_cache_for(&uin);
                     if let Some(wtx) = WORKER_TX.get() {
@@ -208,15 +229,23 @@ pub(super) async fn handle_mobile_sync_controls(
                 if crate::history_sync::active_v2_sync_id().as_deref() != Some(sync_id.as_str()) {
                     // Send `cmd 591` (OutDated) at most once per stale session; replayed `603_1`
                     // batches would otherwise flood the socket with duplicate dispose frames.
+                    // The batch cannot be imported: its ephemeral key and session record belong
+                    // to an earlier attempt and are no longer in memory. Dispose it in the
+                    // background; `dispose_sync_v2_session` sends 591s one at a time and waits
+                    // for each ack, so many stale ids never turn into a burst (#222).
                     if crate::history_sync::mark_stale_sync_v2_disposed(&sync_id) {
                         crate::logger::log_sync(&format!(
                             "bỏ qua + dọn 591 batch cũ: sync={} type={}",
                             sync_id, batch_type
                         ));
-                        crate::socket::send_sync_ack_delete(
-                            &sync_id,
-                            crate::socket::SYNC_DISPOSE_OUTDATED,
-                        );
+                        let stale_id = sync_id.clone();
+                        tokio::spawn(async move {
+                            crate::history_sync::dispose_sync_v2_session(
+                                &stale_id,
+                                crate::socket::SYNC_DISPOSE_OUTDATED,
+                            )
+                            .await;
+                        });
                     }
                     continue;
                 }
@@ -4272,10 +4301,28 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let file_path = url.strip_prefix("local://").unwrap_or(&url);
                                         (std::fs::read(file_path).ok(), false, false, url.clone())
                                     } else {
+                                        // Only the HTTP client is needed: never clone the whole session,
+                                        // and never wait forever on its lock while a long sync holds it,
+                                        // or every photo stays on "Đang tải hình ảnh..." (#217).
+                                        let client = match tokio::time::timeout(
+                                            std::time::Duration::from_secs(10),
+                                            session_clone.lock(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(s) => s.http.clone(),
+                                            Err(_) => {
+                                                let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                                    key,
+                                                    permanent: false,
+                                                });
+                                                ctx_clone.request_repaint();
+                                                return;
+                                            }
+                                        };
                                         let Ok(_fetch_permit) = fetch_sem.acquire_owned().await else {
                                             return;
                                         };
-                                        let client = { session_clone.lock().await.clone().http };
                                         let fetch_url = crate::store::jxl_to_jpg_url(&url);
                                         let photo_preview = key.starts_with("thumb_");
                                         let log_response = |status: reqwest::StatusCode| {
@@ -4358,7 +4405,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let Ok(_decode_permit) = decode_sem.acquire_owned().await else {
                                     return;
                                 };
-                                let _ = tokio::task::spawn_blocking(move || {
+                                // A panicking decoder must still report failure, otherwise the key
+                                // stays in `loading_stickers` and the placeholder never resolves.
+                                let panic_key = key.clone();
+                                let panic_tx = gui_tx_clone.clone();
+                                let panic_ctx = ctx_clone.clone();
+                                let decode_join = tokio::task::spawn_blocking(move || {
                                     let _permit_guard = _decode_permit;
                                     let is_svg = bytes.len() >= 5
                                         && (bytes.starts_with(b"<svg")
@@ -4405,8 +4457,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         // Apply smooth anti-aliased circular alpha mask for avatar textures (`ava_*`)
                                         if key.starts_with("ava_") {
                                             let side = rgba.width().min(rgba.height()).clamp(32, 160);
-                                            let x0 = (rgba.width() - side) / 2;
-                                            let y0 = (rgba.height() - side) / 2;
+                                            let x0 = rgba.width().saturating_sub(side) / 2;
+                                            let y0 = rgba.height().saturating_sub(side) / 2;
                                             let cropped = image::imageops::crop_imm(
                                                 &rgba, x0, y0, side, side,
                                             )
@@ -4453,6 +4505,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 })
                                 .await;
+                                if decode_join.is_err() {
+                                    let _ = panic_tx.send(GuiEvent::StickerImageFailed {
+                                        key: panic_key,
+                                        permanent: false,
+                                    });
+                                    panic_ctx.request_repaint();
+                                }
                             });
                         }
                         WorkerCmd::FetchStickerStore => {
@@ -5695,12 +5754,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
     }
 }
 
-const GITHUB_REPO: &str = "ctdoteam1110/ctdozlite";
+const GITHUB_REPO: &str = "WallisSkill/zalo-ui";
 
 pub(crate) async fn fetch_github_latest_release() -> Result<UpdateCheckResult, String> {
     let current_ver = env!("CARGO_PKG_VERSION").to_string();
     let client = reqwest::Client::builder()
-        .user_agent(format!("ctdozlite/{current_ver}"))
+        .user_agent(format!("WiSZalo/{current_ver}"))
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| format!("Khởi tạo HTTP client thất bại: {e}"))?;
@@ -5813,7 +5872,7 @@ async fn apply_github_release_update(
     ctx: &egui::Context,
 ) -> Result<bool, String> {
     let client = reqwest::Client::builder()
-        .user_agent(format!("ctdozlite/{target_version}"))
+        .user_agent(format!("WiSZalo/{target_version}"))
         .timeout(Duration::from_secs(240))
         .build()
         .map_err(|e| format!("Khởi tạo HTTP client thất bại: {e}"))?;
@@ -5943,6 +6002,10 @@ async fn download_attachment_with_original_name(
     account_uin: &str,
 ) -> Result<(String, String), String> {
     let clean_name = crate::chat::resolve_attachment_file_name(Some(file_name), file_name, url);
+    let _slot = MEDIA_DOWNLOAD_SLOTS
+        .acquire()
+        .await
+        .map_err(|e| format!("Không thể tải tập tin: {e}"))?;
     let resp = client
         .get(url)
         .send()
@@ -5951,20 +6014,141 @@ async fn download_attachment_with_original_name(
     if !resp.status().is_success() {
         return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Lỗi đọc dữ liệu tập tin: {e}"))?;
 
     let _ = download_dir;
     let category = crate::storage_manager::MediaCategory::from_filename(&clean_name);
     let target_dir = crate::storage_manager::ensure_media_category_dir(account_uin, category);
 
-    tokio::task::spawn_blocking(move || {
-        crate::storage_manager::write_unique_file_atomic(&target_dir, &clean_name, &bytes)
-    })
-    .await
-    .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"))?
+    // Stream to a temp file next to the destination: RAM stays bounded by the write
+    // buffer, and a failed/cancelled download leaves nothing behind (#229).
+    let mut part = PartFile::create(&target_dir, &clean_name).await?;
+    stream_response_to_part(resp, &mut part, MAX_ATTACHMENT_DOWNLOAD_BYTES).await?;
+    part.persist_unique(target_dir, clean_name).await
+}
+
+/// Upper bound for one attachment/media download streamed to disk (#229).
+const MAX_ATTACHMENT_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Bytes buffered in RAM before each disk write while streaming a download.
+const DOWNLOAD_WRITE_BUF_BYTES: usize = 1024 * 1024;
+/// Concurrent attachment/media downloads; bounds RAM, sockets and disk contention (#229).
+static MEDIA_DOWNLOAD_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(crate::media_resources::ACTIVE_JOBS);
+
+/// Temp `.part` file for a streamed download. Deleted on drop unless persisted, so an
+/// error, a size-limit abort or a dropped (cancelled) future never leaves a partial file.
+struct PartFile {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    persisted: bool,
+}
+
+impl PartFile {
+    async fn create(dir: &std::path::Path, name: &str) -> Result<Self, String> {
+        let path = crate::storage_manager::temp_part_path(dir, name);
+        let open_path = path.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&open_path)
+        })
+        .await
+        .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"))?
+        .map_err(|e| format!("Không thể tạo tập tin tạm: {e}"))?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            persisted: false,
+        })
+    }
+
+    /// Append `buf` on a blocking thread (async worker threads never touch the disk).
+    async fn write(&mut self, buf: Vec<u8>) -> Result<(), String> {
+        use std::io::Write;
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| "Không thể ghi tập tin: tập tin tạm đã đóng".to_string())?;
+        let (file, res) = tokio::task::spawn_blocking(move || {
+            let res = file.write_all(&buf);
+            (file, res)
+        })
+        .await
+        .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"))?;
+        self.file = Some(file);
+        res.map_err(|e| format!("Không thể ghi tập tin: {e}"))
+    }
+
+    /// Flush to disk and move into `target_dir` under a unique name.
+    async fn persist_unique(
+        mut self,
+        target_dir: std::path::PathBuf,
+        name: String,
+    ) -> Result<(String, String), String> {
+        let file = self.file.take();
+        let temp = self.path.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            if let Some(f) = file {
+                f.sync_all()
+                    .map_err(|e| format!("Không thể ghi tập tin: {e}"))?;
+            }
+            crate::storage_manager::persist_temp_file_unique(&target_dir, &name, &temp)
+        })
+        .await
+        .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"))?;
+        if res.is_ok() {
+            self.persisted = true;
+        }
+        res
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.persisted {
+            drop(self.file.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Stream `resp` into `part`, enforcing `max_bytes` on both the declared
+/// `Content-Length` and the bytes actually received. Returns the byte count.
+async fn stream_response_to_part(
+    mut resp: reqwest::Response,
+    part: &mut PartFile,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    let too_large = || {
+        format!(
+            "Tập tin vượt quá giới hạn tải về ({} MB).",
+            max_bytes / (1024 * 1024)
+        )
+    };
+    if resp.content_length().is_some_and(|len| len > max_bytes) {
+        return Err(too_large());
+    }
+    let mut total: u64 = 0;
+    let mut buf: Vec<u8> = Vec::with_capacity(DOWNLOAD_WRITE_BUF_BYTES);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Lỗi đọc dữ liệu tập tin: {e}"))?
+    {
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes {
+            return Err(too_large());
+        }
+        buf.extend_from_slice(&chunk);
+        if buf.len() >= DOWNLOAD_WRITE_BUF_BYTES {
+            let full = std::mem::replace(&mut buf, Vec::with_capacity(DOWNLOAD_WRITE_BUF_BYTES));
+            part.write(full).await?;
+        }
+    }
+    if !buf.is_empty() {
+        part.write(buf).await?;
+    }
+    Ok(total)
 }
 
 /// Download a photo or video and save it straight into the OS Downloads folder (no
@@ -5974,6 +6158,10 @@ async fn save_media_to_downloads(
     url: &str,
     hint: &str,
 ) -> Result<(String, String), String> {
+    let _slot = MEDIA_DOWNLOAD_SLOTS
+        .acquire()
+        .await
+        .map_err(|e| format!("Không thể tải tập tin: {e}"))?;
     let resp = client
         .get(url)
         .send()
@@ -5988,24 +6176,30 @@ async fn save_media_to_downloads(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Lỗi đọc dữ liệu tập tin: {e}"))?;
     let name = media_file_name(hint, url, &content_type, crate::login::unix_now());
     let uin = crate::account_manager::active_uin();
     let category = crate::storage_manager::MediaCategory::from_filename(&name);
     let media_dir = crate::storage_manager::ensure_media_category_dir(&uin, category);
     let target_dir = crate::account_manager::os_downloads_dir();
-    tokio::task::spawn_blocking(move || {
+    // Stream to disk instead of buffering the whole photo/video in RAM (#229).
+    let mut part = PartFile::create(&target_dir, &name).await?;
+    stream_response_to_part(resp, &mut part, MAX_ATTACHMENT_DOWNLOAD_BYTES).await?;
+    let (final_name, final_path) = part.persist_unique(target_dir, name.clone()).await?;
+    let saved = std::path::PathBuf::from(&final_path);
+    // Best-effort archive copy into the account media folder, via a temp file so a
+    // failed copy never leaves a truncated file under the final name.
+    let _ = tokio::task::spawn_blocking(move || {
         let media_copy = media_dir.join(&name);
         if !media_copy.exists() {
-            let _ = std::fs::write(&media_copy, &bytes);
+            let tmp = crate::storage_manager::temp_part_path(&media_dir, &name);
+            if std::fs::copy(&saved, &tmp).is_ok() && !media_copy.exists() {
+                let _ = std::fs::rename(&tmp, &media_copy);
+            }
+            let _ = std::fs::remove_file(&tmp);
         }
-        crate::storage_manager::write_unique_file_atomic(&target_dir, &name, &bytes)
     })
-    .await
-    .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"))?
+    .await;
+    Ok((final_name, final_path))
 }
 
 const MEDIA_EXTENSIONS: [&str; 12] = [
@@ -6062,7 +6256,6 @@ fn media_file_name(hint: &str, url: &str, content_type: &str, ts: i64) -> String
     format!("zalo_{ts}.{ext}")
 }
 
-/// Download attachment bytes for in-app preview, bounded at 10 MiB (no disk write).
 async fn fetch_and_parse_zinstant_card(
     url: &str,
     base: &crate::chat::OaRichCard,
@@ -6098,6 +6291,8 @@ async fn fetch_and_parse_zinstant_card(
     crate::chat::parse_zinstant_html(&html, base)
 }
 
+/// Download attachment bytes for in-app preview, bounded at 10 MiB while streaming
+/// (enforced even without `Content-Length`; no disk write).
 async fn download_preview_bytes(
     client: &reqwest::Client,
     url: &str,

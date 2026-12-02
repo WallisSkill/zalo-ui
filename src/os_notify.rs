@@ -73,7 +73,7 @@ fn dispatch(title: &str, body: &str, linux_icon: &str, mac_sound: Option<&str>) 
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("notify-send")
-            .args(["-a", "ctdozlite", "-i", linux_icon, "--", &title, &body])
+            .args(["-a", "WiS Zalo", "-i", linux_icon, "--", &title, &body])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -144,7 +144,7 @@ pub fn notify_chat_batch(banners: &[(String, String)]) {
     }
     if banners.len() > 3 {
         notify(
-            "ctdozlite",
+            "WiS Zalo",
             &format!("… và {} hội thoại khác có tin nhắn mới", banners.len() - 3),
         );
     }

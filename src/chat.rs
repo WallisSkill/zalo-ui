@@ -2460,18 +2460,6 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-fn md5_hex_bytes(bytes: &[u8]) -> String {
-    use md5::{Digest, Md5};
-    let mut h = Md5::new();
-    h.update(bytes);
-    let out = h.finalize();
-    out.iter().fold(String::with_capacity(32), |mut acc, b| {
-        use std::fmt::Write;
-        let _ = write!(acc, "{b:02x}");
-        acc
-    })
-}
-
 /// How long `send_attachment` waits for the `file_done` control event of an async file upload.
 const FILE_DONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 /// How long an unclaimed `file_done` event is kept for a waiter that registers late.
@@ -3017,6 +3005,75 @@ pub async fn send_attachment_ext(
     send_attachment_in_layout(s, to_id, is_group, file_path, caption, is_original_hd, None).await
 }
 
+/// Streaming MD5 of a file (1 MiB reads), so uploads never hold the whole file in RAM.
+fn md5_hex_file(path: &std::path::Path) -> std::io::Result<String> {
+    use md5::{Digest, Md5};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut h = Md5::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let out = h.finalize();
+    Ok(out.iter().fold(String::with_capacity(32), |mut acc, b| {
+        use std::fmt::Write;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    }))
+}
+
+/// Read exactly `len` bytes from the current position (one upload chunk).
+fn read_exact_chunk(file: &mut std::fs::File, len: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Read just the top-level `moov` box of an MP4/MOV file (bounded at 64 MiB) by
+/// seeking over the other top-level boxes, so metadata probing needs no full read.
+fn read_mp4_moov_box(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut pos = 0u64;
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0u8; 16];
+        file.read_exact(&mut hdr[..8]).ok()?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let total = match size32 {
+            0 => file_len - pos,
+            1 => {
+                file.read_exact(&mut hdr[8..16]).ok()?;
+                u64::from_be_bytes(hdr[8..16].try_into().ok()?)
+            }
+            n => n,
+        };
+        if total < 8 {
+            return None;
+        }
+        if &hdr[4..8] == b"moov" {
+            let len = total.min(file_len - pos);
+            if len > MAX_MOOV_BYTES {
+                return None;
+            }
+            file.seek(SeekFrom::Start(pos)).ok()?;
+            let mut buf = vec![0u8; len as usize];
+            file.read_exact(&mut buf).ok()?;
+            return Some(buf);
+        }
+        pos = pos.checked_add(total)?;
+    }
+    None
+}
+
 /// Upload and send one attachment; when `layout` is set and the file is a photo sent via
 /// `photo_original/send`, it joins that album. Videos, files and the single-shot photo
 /// fallback ignore `layout`.
@@ -3036,8 +3093,8 @@ pub async fn send_attachment_in_layout(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let file_bytes = std::fs::read(file_path)?;
-    if file_bytes.is_empty() {
+    let file_len = std::fs::metadata(file_path)?.len();
+    if file_len == 0 {
         anyhow::bail!("Tập tin rỗng (0 byte)");
     }
     let file_name = file_path
@@ -3056,6 +3113,13 @@ pub async fn send_attachment_in_layout(
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
     );
     let is_video = matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v");
+    // Only photos are held in RAM (dimension probe needs the decoded image). Videos and
+    // documents are streamed from disk one chunk at a time (#229).
+    let file_bytes: Vec<u8> = if is_image {
+        std::fs::read(file_path)?
+    } else {
+        Vec::new()
+    };
 
     let file_host = if s.domains.file.is_empty() {
         "https://tt-files-wpa.zaloapp.com"
@@ -3071,9 +3135,11 @@ pub async fn send_attachment_in_layout(
         to_id
     };
     let client_id = next_client_message_id();
-    let total_size = file_bytes.len() as u64;
+    let total_size = file_len;
     let chunk_size: usize = 1_048_576; // 1 MiB chunks
-    let total_chunks = file_bytes.len().div_ceil(chunk_size).max(1);
+    let total_chunks = usize::try_from(file_len.div_ceil(chunk_size as u64))
+        .unwrap_or(usize::MAX)
+        .max(1);
     let target_type = if is_group { 11 } else { 2 };
 
     if is_image {
@@ -3318,16 +3384,39 @@ pub async fn send_attachment_in_layout(
         "txt" | "md" | "log" => "text/plain",
         _ => "application/octet-stream",
     };
-    let checksum = md5_hex_bytes(&file_bytes);
+    let checksum = {
+        let path = file_path.to_path_buf();
+        tokio::task::spawn_blocking(move || md5_hex_file(&path))
+            .await
+            .map_err(|e| anyhow::anyhow!("lỗi tác vụ đọc tập tin: {e}"))??
+    };
     let upload_ep = if is_group {
         "/api/group/asyncfile/upload"
     } else {
         "/api/message/asyncfile/upload"
     };
 
+    let mut reader = Some(std::fs::File::open(file_path)?);
     let mut last_up_dec = Value::Null;
-    for (idx, chunk) in file_bytes.chunks(chunk_size).enumerate() {
+    for idx in 0..total_chunks {
         let chunk_id = idx + 1;
+        let offset = idx as u64 * chunk_size as u64;
+        let want = (file_len - offset).min(chunk_size as u64) as usize;
+        let file = reader
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("tập tin tải lên đã đóng"))?;
+        let (file, chunk) = tokio::task::spawn_blocking(move || {
+            let mut file = file;
+            let chunk = read_exact_chunk(&mut file, want);
+            (file, chunk)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("lỗi tác vụ đọc tập tin: {e}"))?;
+        reader = Some(file);
+        let chunk = chunk.map_err(|e| {
+            anyhow::anyhow!("đọc phần {chunk_id}/{total_chunks} thất bại (tập tin đã thay đổi?): {e}")
+        })?;
+        let chunk = chunk.as_slice();
         let mut m = serde_json::Map::new();
         m.insert("totalChunk".into(), json!(total_chunks));
         m.insert("fileName".into(), json!(file_name));
@@ -3382,7 +3471,16 @@ pub async fn send_attachment_in_layout(
     }
 
     if is_video && !file_url.is_empty() {
-        let (duration_ms, vid_w, vid_h) = probe_video_metadata(file_path, &file_bytes);
+        // Only the `moov` box is needed for duration/size; never load the whole video.
+        let moov = {
+            let path = file_path.to_path_buf();
+            tokio::task::spawn_blocking(move || read_mp4_moov_box(&path))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
+        let (duration_ms, vid_w, vid_h) = probe_video_metadata(file_path, &moov);
         let thumb_url = match generate_video_thumbnail_jpeg(file_path, vid_w, vid_h) {
             Some(jpeg) => upload_video_thumbnail(
                 s,
@@ -11646,7 +11744,9 @@ pub async fn send_seen_v2(
 /// Request mobile message sync (`pullMobileMsg` @ `app.asar`, cmd `12000`, `file` endpoint, #68, #73).
 /// Sends a wake-up/sync signal with a 2048-bit RSA SPKI DER public key to the user's phone Zalo client.
 pub async fn request_phone_sync(s: &Session, public_key: &str) -> Result<Value> {
-    let temp_key = crate::history_sync::latest_mobile_temp_key();
+    let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
+    let temp_key = crate::history_sync::mobile_temp_key_for(uin);
+    crate::history_sync::log_temp_key_presence("12000 pull_mobile_msg", temp_key.len());
     request_phone_sync_with_temp_key(s, public_key, &temp_key).await
 }
 
@@ -11725,7 +11825,8 @@ pub fn build_sync_v2_payload(
     sync_id: &str,
     partitions: &[String],
 ) -> Result<serde_json::Value> {
-    let temp_key = crate::history_sync::latest_mobile_temp_key();
+    let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
+    let temp_key = crate::history_sync::mobile_temp_key_for(uin);
     let keys = crate::history_sync::current_v2_keys()
         .map_err(|_| anyhow::anyhow!("chưa có khóa Sync V2 — gọi wake_phone_sync_v2 trước"))?;
     let (ik_pub, ek_pub) = (keys.ik_pub, keys.ek_pub);
@@ -12004,18 +12105,51 @@ pub fn send_sync_v2_request_with_queries(
     sync_id: &str,
     noised_ids: &[String],
 ) -> Result<bool> {
+    Ok(send_sync_v2_request_with_queries_id(s, sync_id, noised_ids)?.is_some())
+}
+
+/// Same as [`send_sync_v2_request_with_queries`] but returns the WebSocket `reqId`
+/// (`None` when the socket is not connected) so the caller can wait for the server ack.
+pub fn send_sync_v2_request_with_queries_id(
+    s: &Session,
+    sync_id: &str,
+    noised_ids: &[String],
+) -> Result<Option<String>> {
     let sync_data = build_sync_v2_payload(s, sync_id, noised_ids)?;
+    let temp_key_len = sync_data
+        .get("tempKey")
+        .and_then(Value::as_str)
+        .map_or(0, str::len);
+    crate::history_sync::log_temp_key_presence("590 transfer_sync2", temp_key_len);
     crate::logger::log_sync(&format!(
         "590 payload: {}",
-        sync_data.to_string().chars().take(600).collect::<String>()
+        redact_sync_v2_payload_for_log(&sync_data)
+            .chars()
+            .take(600)
+            .collect::<String>()
     ));
-    let sent_ws = crate::socket::send_sync_message_ws_request(&sync_data);
+    let req_id = crate::socket::send_sync_message_ws_request_with_id(&sync_data);
     crate::logger::log_sync(&format!(
         "590 gửi: sync={} ws_590={}",
         &sync_id.chars().take(8).collect::<String>(),
-        sent_ws
+        req_id.is_some()
     ));
-    Ok(sent_ws)
+    Ok(req_id)
+}
+
+/// Render a `cmd 590` payload for `sync_debug.log` with session secrets masked.
+///
+/// `tempKey` is a phone-issued session secret and must never reach the log; only its
+/// length is kept so a missing key is still diagnosable (#236).
+pub(crate) fn redact_sync_v2_payload_for_log(payload: &Value) -> String {
+    let mut shown = payload.clone();
+    if let Some(obj) = shown.as_object_mut() {
+        if let Some(tk) = obj.get("tempKey").and_then(Value::as_str) {
+            let masked = format!("<redacted len={}>", tk.len());
+            obj.insert("tempKey".to_string(), Value::String(masked));
+        }
+    }
+    shown.to_string()
 }
 
 /// Cancel an active mobile message sync request (`cancelTransferMessage` @ `app.asar:14372356`, cmd `12700`, #68).
@@ -12531,4 +12665,16 @@ pub async fn leave_group(s: &Session, grid: &str, silent: bool) -> Result<Value>
         }
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod sync_v2_log_redaction_tests {
+    #[test]
+    fn sync_v2_payload_log_masks_temp_key() {
+        let payload = serde_json::json!({"syncId": "abc", "tempKey": "SECRET-TEMP-KEY"});
+        let shown = super::redact_sync_v2_payload_for_log(&payload);
+        assert!(!shown.contains("SECRET-TEMP-KEY"));
+        assert!(shown.contains("<redacted len=15>"));
+        assert!(shown.contains("abc"));
+    }
 }

@@ -183,6 +183,11 @@ fn canonicalize_for_compare(path: &Path) -> PathBuf {
 
 /// Move `media/` and `cache/` from `old_root` into `new_root`, rejecting nested paths and
 /// preserving all source data if any copy fails or encounters an existing destination file.
+///
+/// Data-safety contract (#233): every copy error propagates, each copied file is
+/// fsynced and size-verified, the whole tree is re-verified against the source,
+/// and only then are sources removed. On any failure everything this call created
+/// in the destination is rolled back and the source is left untouched.
 pub fn relocate_storage_dirs(old_root: &Path, new_root: &Path) -> Result<(), String> {
     let old_canon = canonicalize_for_compare(old_root);
     let new_canon = canonicalize_for_compare(new_root);
@@ -194,21 +199,37 @@ pub fn relocate_storage_dirs(old_root: &Path, new_root: &Path) -> Result<(), Str
                     .to_string(),
             );
         }
+        let mut created: Vec<PathBuf> = Vec::new();
         let mut copied_sources = Vec::new();
-        for sub in ["media", "cache"] {
-            let src = old_root.join(sub);
-            let dst = new_root.join(sub);
-            if src.is_dir() {
-                copy_dir_recursive(&src, &dst)
-                    .map_err(|e| format!("Không thể sao chép thư mục {sub}: {e}"))?;
-                copied_sources.push(src);
-            } else {
-                std::fs::create_dir_all(&dst)
-                    .map_err(|e| format!("Không thể tạo thư mục {sub}: {e}"))?;
+        let copy_res = (|| -> Result<(), String> {
+            for sub in ["media", "cache"] {
+                let src = old_root.join(sub);
+                let dst = new_root.join(sub);
+                if src.is_dir() {
+                    copy_dir_recursive(&src, &dst, &mut created)
+                        .map_err(|e| format!("Không thể sao chép thư mục {sub}: {e}"))?;
+                    verify_copied_tree(&src, &dst)
+                        .map_err(|e| format!("Sao chép thư mục {sub} không khớp: {e}"))?;
+                    copied_sources.push(src);
+                } else {
+                    create_dir_tracked(&dst, &mut created)
+                        .map_err(|e| format!("Không thể tạo thư mục {sub}: {e}"))?;
+                }
             }
+            Ok(())
+        })();
+        if let Err(e) = copy_res {
+            rollback_created(&created);
+            return Err(e);
         }
         for src in copied_sources {
-            let _ = std::fs::remove_dir_all(&src);
+            // The verified copy is authoritative now; a leftover source only costs disk.
+            if let Err(e) = std::fs::remove_dir_all(&src) {
+                crate::logger::log_error(
+                    "storage_manager::relocate_storage_dirs",
+                    &format!("remove old {}: {e}", src.display()),
+                );
+            }
         }
     } else {
         std::fs::create_dir_all(new_root.join("media"))
@@ -219,8 +240,66 @@ pub fn relocate_storage_dirs(old_root: &Path, new_root: &Path) -> Result<(), Str
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
+/// `create_dir_all` that records every directory it actually created (outermost first).
+fn create_dir_tracked(dir: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.symlink_metadata().is_ok() {
+            break;
+        }
+        missing.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    std::fs::create_dir_all(dir)?;
+    created.extend(missing.into_iter().rev());
+    Ok(())
+}
+
+/// Undo a failed relocation: delete created files and (now empty) created dirs, newest first.
+fn rollback_created(created: &[PathBuf]) {
+    for path in created.iter().rev() {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {
+                let _ = std::fs::remove_dir(path);
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Copy one file into a destination that must not exist yet, then fsync and size-check it.
+fn copy_file_verified(src: &Path, dst: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(src)?;
+    let expected = input.metadata()?.len();
+    // `create_new` makes the existence check and creation one atomic step.
+    let mut output = match std::fs::OpenOptions::new().write(true).create_new(true).open(dst) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("Tập tin đích đã tồn tại: {}", dst.display()),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    created.push(dst.to_path_buf());
+    let copied = std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    if copied != expected {
+        return Err(std::io::Error::other(format!(
+            "Sao chép thiếu dữ liệu ({copied}/{expected} byte): {}",
+            src.display()
+        )));
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    create_dir_tracked(dst, created)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
@@ -233,15 +312,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             ));
         }
         if ty.is_dir() {
-            copy_dir_recursive(&src_path, &dest_path)?;
+            copy_dir_recursive(&src_path, &dest_path, created)?;
         } else if ty.is_file() {
-            if dest_path.exists() || dest_path.symlink_metadata().is_ok() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("Tập tin đích đã tồn tại: {}", dest_path.display()),
-                ));
-            }
-            std::fs::copy(&src_path, &dest_path)?;
+            copy_file_verified(&src_path, &dest_path, created)?;
         } else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -250,6 +323,96 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Re-walk `src` and confirm every file exists in `dst` with the same size.
+fn verify_copied_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dest_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            verify_copied_tree(&entry.path(), &dest_path)?;
+        } else {
+            let want = entry.metadata()?.len();
+            let got = std::fs::metadata(&dest_path)?.len();
+            if want != got {
+                return Err(std::io::Error::other(format!(
+                    "{}: {got}/{want} byte",
+                    dest_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unique hidden temp path in `dir` for a streamed download of `name` (`.<name>.<tag>.part`).
+///
+/// The temp file lives in the final directory so [`persist_temp_file_unique`] is a
+/// same-volume rename, never a cross-device copy.
+pub fn temp_part_path(dir: &Path, name: &str) -> PathBuf {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let short: String = name.chars().take(40).collect();
+    dir.join(format!(
+        ".{short}.{}-{nanos}-{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Move a fully written temp file into `target_dir` under a unique name derived from `name`
+/// (same ` (n)` collision scheme as [`write_unique_file_atomic`]). Returns `(final_name, full_path)`.
+///
+/// The final name is reserved with `create_new` (atomic uniqueness) and then replaced by
+/// renaming the temp file over it; on failure the reservation is removed and the temp
+/// file is left for the caller to clean up.
+pub fn persist_temp_file_unique(
+    target_dir: &Path,
+    name: &str,
+    temp_path: &Path,
+) -> Result<(String, String), String> {
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Không thể tạo thư mục lưu file: {e}"))?;
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot_idx) if dot_idx > 0 && dot_idx + 1 < name.len() => {
+            (&name[..dot_idx], Some(&name[dot_idx + 1..]))
+        }
+        _ => (name, None),
+    };
+    for suffix_idx in 0_u32..=10_000 {
+        let final_name = if suffix_idx == 0 {
+            name.to_string()
+        } else {
+            match ext {
+                Some(e) => format!("{stem} ({suffix_idx}).{e}"),
+                None => format!("{stem} ({suffix_idx})"),
+            }
+        };
+        let dest_path = target_dir.join(&final_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest_path)
+        {
+            Ok(reserved) => {
+                drop(reserved);
+                if let Err(e) = std::fs::rename(temp_path, &dest_path) {
+                    let _ = std::fs::remove_file(&dest_path);
+                    return Err(format!("Không thể lưu tập tin: {e}"));
+                }
+                return Ok((final_name, dest_path.display().to_string()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Không thể ghi tập tin: {e}")),
+        }
+    }
+    Err("Không thể tạo tên tập tin duy nhất sau 10000 lần thử".to_string())
 }
 
 /// Atomically create a unique file in `target_dir` for `name` (appending ` (1)`, ` (2)`, ...

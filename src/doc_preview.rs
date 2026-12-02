@@ -9,6 +9,17 @@ use std::io::{Cursor, Read};
 pub const MAX_PREVIEW_CHARS: usize = 20_000;
 /// Max download size for a preview fetch (10 MiB).
 pub const MAX_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
+/// Max decompressed size of one zip entry read for preview (docx/pptx/xlsx XML parts).
+///
+/// Office files are zip archives; a tiny compressed entry can expand to gigabytes
+/// (zip bomb) and allocation failure aborts the process (#246).
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+/// Max total decompressed size of a zip-based spreadsheet before handing it to calamine.
+pub const MAX_ZIP_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+/// Max number of entries accepted in a zip-based Office archive.
+const MAX_ZIP_ENTRIES: usize = 10_000;
+/// User-facing error when decompressed Office content exceeds the preview budget.
+const ZIP_TOO_LARGE_MSG: &str = "File quá lớn để xem trước, hãy mở ngoài.";
 /// Max spreadsheet rows extracted per sheet.
 const MAX_SHEET_ROWS: usize = 100;
 /// Max spreadsheet columns extracted per row.
@@ -164,13 +175,63 @@ fn read_zip_entry(bytes: &[u8], name: &str) -> Result<String, String> {
     let cursor = Cursor::new(bytes);
     let mut archive =
         zip::ZipArchive::new(cursor).map_err(|e| format!("Không mở được file Office: {e}"))?;
-    let mut file = archive
+    let file = archive
         .by_name(name)
         .map_err(|_| format!("Thiếu {name} trong file Office."))?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)
+    // Reject on the declared size first, then enforce the cap on the actual
+    // decompressed stream because the header size is attacker-controlled.
+    if file.size() > MAX_ZIP_ENTRY_BYTES {
+        return Err(ZIP_TOO_LARGE_MSG.to_string());
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_ZIP_ENTRY_BYTES + 1)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("Không đọc được {name}: {e}"))?;
-    Ok(text)
+    if buf.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+        return Err(ZIP_TOO_LARGE_MSG.to_string());
+    }
+    String::from_utf8(buf).map_err(|e| format!("Không đọc được {name}: {e}"))
+}
+
+/// Verify a zip-based Office archive decompresses within the preview budget.
+///
+/// Streams every entry into a sink (bounded memory) and counts the real output,
+/// so a lying header cannot smuggle a bomb past the check. Used before calamine,
+/// which decompresses parts without any size limit.
+fn ensure_zip_within_budget(bytes: &[u8]) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| format!("Không mở được file Office: {e}"))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(ZIP_TOO_LARGE_MSG.to_string());
+    }
+    let mut declared: u64 = 0;
+    for i in 0..archive.len() {
+        let f = archive
+            .by_index_raw(i)
+            .map_err(|e| format!("Không mở được file Office: {e}"))?;
+        if f.size() > MAX_ZIP_ENTRY_BYTES {
+            return Err(ZIP_TOO_LARGE_MSG.to_string());
+        }
+        declared = declared.saturating_add(f.size());
+        if declared > MAX_ZIP_TOTAL_BYTES {
+            return Err(ZIP_TOO_LARGE_MSG.to_string());
+        }
+    }
+    let mut remaining = MAX_ZIP_TOTAL_BYTES;
+    for i in 0..archive.len() {
+        let Ok(f) = archive.by_index(i) else {
+            // Encrypted/unsupported entries are left for calamine to reject.
+            continue;
+        };
+        let cap = remaining.min(MAX_ZIP_ENTRY_BYTES);
+        let n = std::io::copy(&mut f.take(cap + 1), &mut std::io::sink())
+            .map_err(|e| format!("Không đọc được file Office: {e}"))?;
+        if n > cap {
+            return Err(ZIP_TOO_LARGE_MSG.to_string());
+        }
+        remaining -= n;
+    }
+    Ok(())
 }
 
 fn local_name_eq(e: &quick_xml::events::BytesStart<'_>, tag: &str) -> bool {
@@ -400,9 +461,12 @@ fn list_zip_names(bytes: &[u8]) -> Result<Vec<String>, String> {
     let cursor = std::io::Cursor::new(bytes);
     let mut archive =
         zip::ZipArchive::new(cursor).map_err(|e| format!("Không mở được file Office: {e}"))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(ZIP_TOO_LARGE_MSG.to_string());
+    }
     let mut names = Vec::new();
     for i in 0..archive.len() {
-        if let Ok(f) = archive.by_index(i) {
+        if let Ok(f) = archive.by_index_raw(i) {
             if let Ok(name) = f.name() {
                 names.push(name.into_owned());
             }
@@ -485,6 +549,11 @@ where
 
 fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<String, String> {
     use calamine::{Ods, Xls, Xlsb, Xlsx, open_workbook_auto_from_rs, open_workbook_from_rs};
+    // Zip-based formats (xlsx/xlsm/xlsb/ods) are bomb-checked before calamine
+    // decompresses them unbounded. Legacy .xls is an OLE container (no compression).
+    if bytes.starts_with(b"PK") {
+        ensure_zip_within_budget(bytes)?;
+    }
     let res = match ext {
         "xls" => open_workbook_from_rs::<Xls<_>, _>(Cursor::new(bytes))
             .map_err(|e| e.to_string())
@@ -982,4 +1051,61 @@ fn strip_rtf(s: &str) -> String {
         }
     }
     collapsed.trim().to_string()
+}
+
+#[cfg(test)]
+mod zip_bomb_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Build an in-memory zip whose single entry decompresses to `size` zero bytes.
+    fn zip_with_entry(name: &str, size: usize) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut out);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .large_file(size as u64 > u32::MAX as u64);
+            w.start_file(name, opts).unwrap();
+            let chunk = vec![b' '; 1024 * 1024];
+            let mut left = size;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                w.write_all(&chunk[..n]).unwrap();
+                left -= n;
+            }
+            w.finish().unwrap();
+        }
+        out.into_inner()
+    }
+
+    #[test]
+    fn docx_entry_over_cap_is_rejected_not_aborted() {
+        let bytes = zip_with_entry("word/document.xml", MAX_ZIP_ENTRY_BYTES as usize + 1024);
+        assert!(bytes.len() < MAX_PREVIEW_BYTES, "bomb must fit the download cap");
+        let err = extract_text(&bytes, "docx").unwrap_err();
+        assert_eq!(err, ZIP_TOO_LARGE_MSG);
+    }
+
+    #[test]
+    fn small_docx_entry_still_reads() {
+        let xml = "<w:document><w:body><w:p><w:r><w:t>Xin chao</w:t></w:r></w:p></w:body></w:document>";
+        let mut out = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut out);
+            w.start_file("word/document.xml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(xml.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        let text = extract_text(&out.into_inner(), "docx").unwrap();
+        assert!(text.contains("Xin chao"));
+    }
+
+    #[test]
+    fn xlsx_bomb_is_rejected_before_calamine() {
+        let bytes = zip_with_entry("xl/worksheets/sheet1.xml", MAX_ZIP_ENTRY_BYTES as usize + 1024);
+        let err = extract_text(&bytes, "xlsx").unwrap_err();
+        assert_eq!(err, ZIP_TOO_LARGE_MSG);
+    }
 }

@@ -339,7 +339,7 @@ pub(super) fn render_call_card_widget(
         let call_btn = egui::Button::new(
             RichText::new(btn_label)
                 .size(12.5)
-                .color(Color32::WHITE)
+                .color(pal.primary_fg)
                 .strong(),
         )
         .fill(pal.primary)
@@ -581,6 +581,62 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
 /// Detect `Ctrl+V` or `Shift+Insert` reliably on Windows even when `egui-winit` swallows `Key::V`
 /// because the system clipboard contains an image instead of UTF-8 text.
 pub(super) fn is_clipboard_paste_triggered(ctx: &egui::Context) -> bool {
+    use std::sync::atomic::Ordering;
+    let raw = raw_clipboard_paste_trigger(ctx);
+    let stored = LAST_PASTE_TRIGGER_MS.load(Ordering::SeqCst);
+    let mut last = (stored != u64::MAX).then_some(stored);
+    let fire = debounce_paste_trigger(raw, paste_clock_ms(), &mut last);
+    if let (true, Some(ms)) = (fire, last) {
+        LAST_PASTE_TRIGGER_MS.store(ms, Ordering::SeqCst);
+    }
+    fire
+}
+
+/// Window in which a second paste trigger is treated as an echo of the same keypress (#220).
+const PASTE_ECHO_WINDOW_MS: u64 = 400;
+
+/// Last accepted paste trigger (ms on [`paste_clock_ms`]); `u64::MAX` means never.
+static LAST_PASTE_TRIGGER_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Last time a paste was consumed as an attachment; `u64::MAX` means never.
+static LAST_ATTACHMENT_PASTE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn paste_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Collapse the two detectors (egui key/Paste event and the Win32 key-edge probe) into one
+/// trigger per keypress. The Win32 probe can fire a frame before winit delivers `Key::V`
+/// (the composer repaints every 16 ms while Ctrl is held), so one Ctrl+V used to queue the
+/// clipboard image twice (#220).
+pub fn debounce_paste_trigger(raw: bool, now_ms: u64, last_ms: &mut Option<u64>) -> bool {
+    if !raw {
+        return false;
+    }
+    if let Some(prev) = *last_ms {
+        if now_ms.saturating_sub(prev) < PASTE_ECHO_WINDOW_MS {
+            return false;
+        }
+    }
+    *last_ms = Some(now_ms);
+    true
+}
+
+/// Record that the current paste gesture was consumed as an attachment.
+pub(super) fn mark_clipboard_attachment_pasted() {
+    LAST_ATTACHMENT_PASTE_MS.store(paste_clock_ms(), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `true` right after a paste was consumed as an attachment; the echo `Event::Paste` from the
+/// same keypress must then be swallowed so the composer does not also receive text.
+pub(super) fn clipboard_attachment_paste_recent() -> bool {
+    let last = LAST_ATTACHMENT_PASTE_MS.load(std::sync::atomic::Ordering::SeqCst);
+    last != u64::MAX && paste_clock_ms().saturating_sub(last) < PASTE_ECHO_WINDOW_MS
+}
+
+fn raw_clipboard_paste_trigger(ctx: &egui::Context) -> bool {
     let egui_paste = ctx.input(|i| {
         (i.modifiers.ctrl && i.key_pressed(Key::V))
             || (i.modifiers.shift && i.key_pressed(Key::Insert))
@@ -1872,6 +1928,23 @@ pub(super) fn render_chat_markdown_block_opts(
     enabled: bool,
     zalo_bold: bool,
 ) -> Option<String> {
+    // Labels are non-selectable app-wide so they cannot steal clicks from the row or card
+    // under them (#218); message text is the one place users select and copy.
+    let prev_selectable = ui.style().interaction.selectable_labels;
+    ui.style_mut().interaction.selectable_labels = true;
+    let out = render_chat_markdown_block_inner(ui, raw, text_col, pal, enabled, zalo_bold);
+    ui.style_mut().interaction.selectable_labels = prev_selectable;
+    out
+}
+
+fn render_chat_markdown_block_inner(
+    ui: &mut egui::Ui,
+    raw: &str,
+    text_col: Color32,
+    pal: &ThemePalette,
+    enabled: bool,
+    zalo_bold: bool,
+) -> Option<String> {
     if !enabled {
         ui.add(egui::Label::new(RichText::new(raw).size(14.0).color(text_col)).wrap());
         return None;
@@ -2019,6 +2092,34 @@ fn photo_placeholder_width(max_text_width: f32) -> f32 {
     max_text_width
         .min(280.0)
         .max(110.0_f32.min(max_text_width))
+}
+
+thread_local! {
+    /// Pixel size of photo textures seen this session, by texture key. Survives LRU eviction
+    /// so a re-fetching placeholder can reserve the final size.
+    static PHOTO_SIZE_HINTS: std::cell::RefCell<HashMap<String, [usize; 2]>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Upper bound on remembered photo sizes; the map is reset when exceeded.
+const MAX_PHOTO_SIZE_HINTS: usize = 8192;
+
+fn remember_photo_size_hint(key: &str, size: [usize; 2]) {
+    PHOTO_SIZE_HINTS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            if map.get(key) == Some(&size) {
+                return;
+            }
+            if map.len() >= MAX_PHOTO_SIZE_HINTS {
+                map.clear();
+            }
+            map.insert(key.to_string(), size);
+        }
+    });
+}
+
+fn photo_size_hint(key: &str) -> Option<[usize; 2]> {
+    PHOTO_SIZE_HINTS.with(|cell| cell.try_borrow().ok().and_then(|map| map.get(key).copied()))
 }
 
 /// Resolve the short single-line status text painted inside an unloaded photo placeholder box.
@@ -2213,6 +2314,7 @@ pub(super) fn render_message_body(
                         let _ = open_external_url(&open_target);
                     }
                 } else {
+                    remember_photo_size_hint(&key, [tw, th]);
                     let src = media_source_size(msg, Some([tw, th])).unwrap_or(Vec2::splat(1.0));
                     let disp = photo_display_size(src, max_text_width);
                     let img = egui::Image::new(tex)
@@ -2278,7 +2380,9 @@ pub(super) fn render_message_body(
             } else {
                 let exhausted = crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
                 let retrying = !exhausted && failed_stickers.contains_key(&key);
-                let disp = media_source_size(msg, None)
+                // Size from a texture we already decoded once (then LRU-evicted) keeps the
+                // placeholder at the final size, so scrolling back does not jump (#206).
+                let disp = media_source_size(msg, photo_size_hint(&key))
                     .map(|src| photo_display_size(src, max_text_width))
                     .unwrap_or_else(|| Vec2::new(photo_placeholder_width(max_text_width), 150.0));
                 let (rect, resp) = ui.allocate_exact_size(disp, Sense::click());
@@ -3643,7 +3747,7 @@ fn render_image_file_card(
                             egui::Button::new(
                                 RichText::new("Mở")
                                     .size(12.0)
-                                    .color(Color32::WHITE)
+                                    .color(pal.primary_fg)
                                     .strong(),
                             )
                             .fill(pal.primary)
@@ -4179,7 +4283,7 @@ fn render_doc_card(
                 egui::Button::new(
                     RichText::new("Mở")
                         .size(12.0)
-                        .color(Color32::WHITE)
+                        .color(pal.primary_fg)
                         .strong(),
                 )
                 .fill(primary_btn_fill)

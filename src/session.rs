@@ -533,6 +533,47 @@ pub struct SavedSession {
     /// Optional HTTP/HTTPS/SOCKS5 proxy URL configured for this account/profile (#64).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+    /// Phone-issued sync `temp_key` from `transfer_after_login` (#236).
+    ///
+    /// Session-scoped secret: kept next to `zpw_sek` in the private `session.json` and never
+    /// logged. Absent in files from older builds and until the phone sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_temp_key: Option<String>,
+}
+
+/// Store the phone-issued sync `temp_key` in an existing `session.json` without rewriting
+/// any other field, so a later restart can still address phone sync requests (#236).
+///
+/// Returns `Ok(false)` when the file is missing or belongs to another account.
+///
+/// # Errors
+/// Returns an error when the file cannot be parsed or written.
+pub fn persist_mobile_temp_key(path: &str, uin: &str, temp_key: &str) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let mut doc: Value = serde_json::from_str(&text)?;
+    let file_uin = doc
+        .pointer("/login/uin")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if uin.trim().is_empty() || file_uin != uin.trim() {
+        return Ok(false);
+    }
+    let Some(obj) = doc.as_object_mut() else {
+        return Ok(false);
+    };
+    let key = temp_key.trim();
+    if key.is_empty() {
+        obj.remove("mobile_temp_key");
+    } else {
+        obj.insert("mobile_temp_key".to_string(), Value::String(key.to_string()));
+    }
+    let out = serde_json::to_string_pretty(&doc)?;
+    crate::data_dir::write_private_atomic(std::path::Path::new(path), out.as_bytes())?;
+    Ok(true)
 }
 
 #[derive(Clone)]
@@ -1059,6 +1100,11 @@ impl Session {
             domains: self.domains.clone(),
             expired_at: self.expired_at,
             proxy_url: self.proxy_url.clone(),
+            mobile_temp_key: self
+                .login
+                .as_ref()
+                .map(|l| crate::history_sync::mobile_temp_key_for(&l.uin))
+                .filter(|k| !k.is_empty()),
         };
         let text = serde_json::to_string_pretty(&saved)?;
         crate::data_dir::write_private_atomic(std::path::Path::new(path), text.as_bytes())?;
@@ -1144,6 +1190,12 @@ impl Session {
         }
 
         self.login = saved.login;
+        if let (Some(login), Some(tk)) = (self.login.as_ref(), saved.mobile_temp_key.as_deref()) {
+            // Restore only when nothing fresher is known for this account in this process.
+            if crate::history_sync::mobile_temp_key_for(&login.uin).is_empty() {
+                crate::history_sync::set_mobile_temp_key_for(&login.uin, tk);
+            }
+        }
 
         if let Some(s) = sek {
             self.set_zpw_sek(s);
@@ -1668,4 +1720,33 @@ pub fn truncate(s: &str, n: usize) -> String {
 /// Client-generated device id. Persisted only in memory for now — regenerate per run.
 fn random_imei() -> String {
     crate::call::official_imei()
+}
+
+#[cfg(test)]
+mod mobile_temp_key_tests {
+    use super::*;
+
+    #[test]
+    fn persist_mobile_temp_key_patches_only_matching_account() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo_rust_tk_test_{}_{}",
+            std::process::id(),
+            crate::login::unix_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        let path_s = path.to_string_lossy().to_string();
+        let doc = serde_json::json!({
+            "imei": "i", "zpw_sek": "s", "login": {"uin": "900000000000000003"}, "other": 1
+        });
+        std::fs::write(&path, doc.to_string()).unwrap();
+
+        assert!(!persist_mobile_temp_key(&path_s, "900000000000000004", "k").unwrap());
+        assert!(persist_mobile_temp_key(&path_s, "900000000000000003", "k1").unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["mobile_temp_key"], "k1");
+        assert_eq!(v["other"], 1);
+        assert!(!persist_mobile_temp_key(&dir.join("missing.json").to_string_lossy(), "1", "k").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

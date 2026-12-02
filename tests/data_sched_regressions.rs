@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier};
 use zalo_rust::account_manager::delete_saved_account_in;
 use zalo_rust::scheduler::{
     claim_due_scheduled_messages, list_pending_scheduled, recover_stale_sending_messages,
-    schedule_message, update_scheduled_message,
+    schedule_message, update_scheduled_message, STALE_SENDING_SECS,
 };
 use zalo_rust::storage_manager::{relocate_storage_dirs, write_unique_file_atomic};
 
@@ -238,4 +238,93 @@ fn issue234_recover_stale_sending_messages_marks_failed_and_allows_edit() {
     assert_eq!(after_edit[0].status, "pending");
     assert!(after_edit[0].error_msg.is_empty());
     assert_eq!(after_edit[0].text, "ping updated");
+}
+
+#[test]
+fn issue234_claim_fails_rows_stuck_in_sending_past_threshold() {
+    let base = TempDirGuard::new("234-stale");
+    let db_path = base.path().join("sched.db");
+    let db_str = db_path.to_str().expect("utf8 db path");
+
+    let msg = schedule_message(db_str, "thread-7", "Bob", false, "hello", 2_000, 1_000)
+        .expect("schedule message");
+    let claimed = claim_due_scheduled_messages(db_str, 2_000).expect("claim due");
+    assert_eq!(claimed.len(), 1);
+    // Simulate a lost `mark_scheduled_sent`/`failed` write: the row stays `sending`.
+
+    // Within the in-flight window the row is neither re-claimed nor failed.
+    let again = claim_due_scheduled_messages(db_str, 2_060).expect("claim within window");
+    assert!(again.is_empty(), "sending row must never be claimed twice");
+    let items = list_pending_scheduled(db_str, None).unwrap();
+    assert_eq!(items[0].status, "sending");
+
+    // Past the threshold the row surfaces as failed (visible, never auto-resent).
+    let later = claim_due_scheduled_messages(db_str, 2_000 + STALE_SENDING_SECS + 1)
+        .expect("claim after threshold");
+    assert!(later.is_empty(), "stale row must not be auto-resent");
+    let items = list_pending_scheduled(db_str, None).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, msg.id);
+    assert_eq!(items[0].status, "failed");
+    assert!(!items[0].error_msg.is_empty());
+}
+
+#[test]
+fn issue234_schema_migration_adds_sending_column_to_legacy_table() {
+    let base = TempDirGuard::new("234-legacy");
+    let db_path = base.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE scheduled_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                thread_name TEXT NOT NULL DEFAULT '',
+                is_group INTEGER NOT NULL DEFAULT 0,
+                text TEXT NOT NULL,
+                deliver_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                error_msg TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO scheduled_messages (thread_id, text, deliver_at, created_at, status)
+            VALUES ('t', 'legacy stuck', 10, 1, 'sending');",
+        )
+        .unwrap();
+    }
+    let db_str = db_path.to_str().unwrap();
+    // Legacy rows have no start time (0), so they are already past the threshold.
+    let claimed = claim_due_scheduled_messages(db_str, 100_000).expect("claim on legacy db");
+    assert!(claimed.is_empty());
+    let items = list_pending_scheduled(db_str, None).unwrap();
+    assert_eq!(items[0].status, "failed");
+}
+
+#[test]
+fn issue233_failed_relocation_rolls_back_partial_destination_copy() {
+    let base = TempDirGuard::new("233-rollback");
+    let old_root = base.path().join("old");
+    let new_root = base.path().join("new");
+
+    let src_photo = old_root.join("media").join("100").join("photos").join("a.jpg");
+    let src_video = old_root.join("media").join("100").join("videos").join("b.mp4");
+    let src_cache = old_root.join("cache").join("100").join("c.bin");
+    write_bytes(&src_photo, b"photo");
+    write_bytes(&src_video, &vec![7u8; 256 * 1024]);
+    write_bytes(&src_cache, b"src-cache");
+    // `media` copies fine, then `cache` hits a conflict: the media copy must be undone.
+    let dst_cache = new_root.join("cache").join("100").join("c.bin");
+    write_bytes(&dst_cache, b"dest-cache");
+
+    let err = relocate_storage_dirs(&old_root, &new_root).expect_err("conflict aborts");
+    assert!(!err.is_empty());
+
+    assert_eq!(std::fs::read(&src_photo).unwrap(), b"photo");
+    assert_eq!(std::fs::read(&src_video).unwrap().len(), 256 * 1024);
+    assert_eq!(std::fs::read(&src_cache).unwrap(), b"src-cache");
+    assert_eq!(std::fs::read(&dst_cache).unwrap(), b"dest-cache");
+    assert!(
+        !new_root.join("media").exists(),
+        "partially copied media tree must be rolled back"
+    );
 }

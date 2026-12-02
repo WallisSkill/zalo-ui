@@ -1,9 +1,42 @@
 # Changelog
 
-Mọi thay đổi đáng chú ý của `ctdozlite` được ghi nhận tại tệp này theo chuẩn [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/) và [Semantic Versioning](https://semver.org/).
+Mọi thay đổi đáng chú ý của `WiS Zalo` (và dự án gốc `ctdozlite`) được ghi nhận tại tệp này theo chuẩn [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/) và [Semantic Versioning](https://semver.org/).
 Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes](docs/adr/0003-changelog-policy.md).
 
 ## [Unreleased]
+
+### WiS Zalo (fork của ctdozlite 0.1.5)
+
+#### Thương hiệu & giao diện
+- Đổi tên ứng dụng thành **WiS Zalo** (tiêu đề cửa sổ, khay hệ thống, thông báo, TUI, bộ cài `wiszalo-setup-windows-x86_64.exe`, file chạy `wiszalo.exe`). Thư mục dữ liệu giữ nguyên để dùng tiếp phiên đăng nhập và lịch sử của ctdozlite.
+- Logo mới theo phong cách WiS (nền tối bo góc, chữ "WiS" trắng, "Zalo" xám) — sinh bằng `scripts/gen_wis_icon.py`.
+- Màn hình khởi động (intro) ~2 giây, không làm chậm việc tải; bấm/nhấn phím để bỏ qua; rút gọn khi tắt hiệu ứng.
+- Bảng màu WiS cho chế độ tối/sáng: nền trung tính gần đen, nhấn trắng, điểm vàng WiS Gold (#F5C518); thêm mẫu màu "WiS Gold".
+- Cập nhật tự động lấy bản phát hành từ `WallisSkill/zalo-ui`.
+
+#### Đồng bộ tin nhắn (#236, #202, #222, #250, #170)
+- Lưu `tempKey` theo tài khoản cùng phiên đăng nhập, khôi phục khi mở lại app; báo cần đăng nhập lại bằng QR nếu thiếu.
+- Lỗi cục bộ khi mở phiên V2 (thiếu zproto WASM) được báo ngay trên giao diện, không coi là "điện thoại không phản hồi".
+- Chờ điện thoại xác nhận tới 75 giây (có đếm ngược, huỷ được); 591 gửi tuần tự và chờ ack; đóng các phiên V2 cũ trước khi mở phiên mới (sửa treo 70%).
+- Giới hạn kích thước giải nén dữ liệu đồng bộ; ghi `sync_debug.log` theo dòng nguyên vẹn; không ghi giá trị `tempKey` ra log.
+
+#### Gọi thoại / video (#170, #160, #206)
+- Đổi micro khi đang gọi, nhận thiết bị cắm mới, tự mở lại khi rút thiết bị hoặc đổi thiết bị mặc định.
+- Nhận video từ điện thoại: hỗ trợ H.264 SVC / H.265, cache SPS/PPS, xin keyframe (PLI), khởi động lại ffmpeg khi lỗi.
+- Chất lượng âm thanh: Opus 32 kb/s + FEC, resampler sinc, bộ đệm phát có giới hạn, che mất gói.
+- Giới hạn hàng đợi khung hình video tới UI để tránh tràn RAM/crash khi đang gọi.
+
+#### RAM & an toàn dữ liệu (#246, #229, #233, #234, #198, #245)
+- Chặn file Office "zip bomb" khi xem trước.
+- Tải file đính kèm theo luồng xuống file tạm, dọn khi lỗi; tải lên đọc từng chunk.
+- Đổi thư mục lưu trữ: kiểm tra từng file, hoàn tác khi lỗi, chỉ xoá nguồn khi sao chép đã xác minh.
+- Tin hẹn giờ kẹt ở trạng thái "đang gửi" được đánh dấu thất bại để người dùng tự gửi lại.
+- Khởi động: phát hiện phiên bản đang chạy bị treo, hộp thoại lỗi thay vì thoát im lặng, cách ly `session.json` hỏng.
+
+#### Giao diện (#206, #220, #218, #217, #215)
+- Không còn dán ảnh 2 lần bằng Ctrl+V; vùng bấm hàng hội thoại khớp với hiển thị.
+- Ảnh nhóm không còn kẹt "Đang tải hình ảnh…" (timeout + thử lại); giảm giật khi cuộn ảnh.
+- Thanh cập nhật dùng icon của font đi kèm.
 
 ## [0.1.5] - 2026-12-01
 

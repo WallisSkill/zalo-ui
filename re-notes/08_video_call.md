@@ -231,3 +231,22 @@ Verified only by `cargo test` (86 passed) and `cargo check --all-targets`. The f
 5. Real camera capture + encoder instead of the synthetic NALs (the stream is still fixed SPS/PPS/IDR/P content; the 18-byte IDR is probably why the peer cannot decode it and keeps sending PLI).
 6. Audio -> video upgrade on an existing call via `12006` (not implemented; carrier unconfirmed).
 7. Re-check `CALL_NATIVE_HASH` and the UA against 26.10.20 if the server validates versions.
+
+## Issue #170 part 2: phone -> PC video never shows (2026-12-03, `cargo test --lib` + unit tests only; **not tried on a live call**)
+No capture of a phone call was available; the changes remove receive-side failure modes that match the report
+(PC camera reaches the phone, phone video never renders) without changing anything we send.
+- **PT routing**: `libzrtc.so` maps H.264 SVC key/delta to PT 126/125 (fifth capture section). Those PTs were not in the
+  receive filter, so an SVC stream was dropped before the decoder. Now `is_video_pt` accepts 96/97/98/121/122/125/126.
+- **HEVC**: PT 121/122 were fed to an `-f h264` ffmpeg and checked for H.264 NAL types, so they could never sync.
+  `video_codec_for_pt` now selects `-f hevc` (H.265 NAL classification, VPS/SPS/PPS, HEVC AUD). We still advertise
+  `supportHevcDecode: 0`; this only matters if a peer sends HEVC anyway.
+- **Parameter-set cache** (`ParamSets`, `prepare_video_au`): an IDR that arrives without SPS/PPS gets the last ones seen
+  prepended (hardware encoders may send them once or in a separate access unit; after an ffmpeg restart they were gone
+  for good). The decoder only syncs on a keyframe once parameter sets are known (forced after 90 dropped AUs).
+- **PLI** is sent whenever peer video arrives undecodable, also when our side is audio-only / camera off (before, a
+  peer that switched its camera on during a voice call was never asked for a keyframe).
+- **Fragment gaps**: a missing middle fragment now drops the access unit and triggers PLI (`VideoAssembler`).
+- **GUI**: a voice call switches to the video stage when `call_remote_video` frames arrive; frames are rate-limited
+  (2 in flight per texture key, acknowledged by the GUI) instead of piling up in the unbounded GUI channel (#206).
+- What to read in the next phone capture: `VDEC ffmpeg decoder started codec=...`, `waiting for keyframe + parameter
+  sets ... params_known=`, `first keyframe access unit`, `decoded frame #1`, and `TXST ... vid_au_dropped=`.

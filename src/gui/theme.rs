@@ -74,74 +74,74 @@ impl ThemePalette {
     }
 
     pub(super) fn dark() -> Self {
-        // Atom One Dark + WCAG 2.1 AA compliant contrast tokens (>= 4.5:1)
+        // WiS dark: near-black neutral surfaces, white accent, gold highlights (matches WiSTV).
         Self {
             is_dark: true,
-            bg_app: Color32::from_rgb(34, 38, 43),          // #22262B
-            bg_sidebar: Color32::from_rgb(34, 38, 43),      // #22262B
-            bg_chat_canvas: Color32::from_rgb(29, 32, 37),  // #1D2025
-            bg_elevated: Color32::from_rgb(40, 45, 51),     // #282D33
-            bg_hover: Color32::from_rgb(46, 51, 58),        // #2E333A
-            bg_selected: Color32::from_rgb(31, 52, 77),     // #1F344D
-            bg_input: Color32::from_rgb(26, 29, 34),        // #1A1D22 (darker than bg_elevated)
-            bg_input_track: Color32::from_rgb(31, 35, 41),  // #1F2329 segmented track
-            border: Color32::from_rgb(55, 61, 69),          // #373D45
-            text_primary: Color32::from_rgb(230, 233, 238), // #E6E9EE
-            text_secondary: Color32::from_rgb(170, 178, 190), // #AAB2BE
-            text_muted: Color32::from_rgb(142, 150, 164),   // #8E96A4 (4.66-5.48:1)
-            primary: Color32::from_rgb(37, 99, 235),        // #2563EB (5.17:1 with white)
-            primary_hover: Color32::from_rgb(96, 165, 250), // #60A5FA (4.99-5.51:1 on dark)
-            accent_online: Color32::from_rgb(74, 222, 128), // #4ADE80 (7.96-9.37:1 on dark)
-            danger: Color32::from_rgb(220, 38, 38),         // #DC2626 (4.83:1 with white)
-            danger_text: Color32::from_rgb(248, 113, 113),  // #F87171 (5.02-5.91:1 on dark)
-            warning: Color32::from_rgb(251, 191, 36),       // #FBBF24 (8.31-9.79:1 on dark)
-            reaction_star: Color32::from_rgb(251, 191, 36), // #FBBF24
-            code_bg: Color32::from_rgb(22, 25, 29),         // #16191D
-            link_text: Color32::from_rgb(96, 165, 250),     // #60A5FA
-            primary_fg: Color32::WHITE,
-            bubble_out_bg: Color32::from_rgb(31, 52, 77),     // #1F344D
-            bubble_out_text: Color32::from_rgb(235, 240, 246), // #EBF0F6
-            bubble_out_meta: Color32::from_rgb(157, 178, 204), // #9DB2CC (5.84:1)
-            bubble_in_bg: Color32::from_rgb(40, 45, 51),      // #282D33
-            bubble_in_border: Color32::from_rgb(55, 61, 69),  // #373D45
-            bubble_in_text: Color32::from_rgb(230, 233, 238), // #E6E9EE
-            bubble_in_meta: Color32::from_rgb(150, 159, 174), // #969FAE (5.20:1)
+            bg_app: Color32::from_rgb(17, 17, 19),           // #111113
+            bg_sidebar: Color32::from_rgb(11, 11, 13),       // #0B0B0D
+            bg_chat_canvas: Color32::from_rgb(14, 14, 16),   // #0E0E10
+            bg_elevated: Color32::from_rgb(28, 28, 32),      // #1C1C20
+            bg_hover: Color32::from_rgb(36, 36, 42),         // #24242A
+            bg_selected: Color32::from_rgb(44, 44, 51),      // #2C2C33
+            bg_input: Color32::from_rgb(22, 22, 25),         // #161619
+            bg_input_track: Color32::from_rgb(26, 26, 30),   // #1A1A1E
+            border: Color32::from_rgb(44, 44, 50),           // #2C2C32
+            text_primary: Color32::from_rgb(245, 245, 247),  // #F5F5F7
+            text_secondary: Color32::from_rgb(180, 180, 188), // #B4B4BC
+            text_muted: Color32::from_rgb(142, 142, 150),    // #8E8E96 (>= 5.4:1 on surfaces)
+            primary: Color32::from_rgb(245, 245, 247),       // #F5F5F7 white accent
+            primary_hover: Color32::WHITE,
+            accent_online: Color32::from_rgb(74, 222, 128),  // #4ADE80
+            danger: Color32::from_rgb(220, 38, 38),          // #DC2626
+            danger_text: Color32::from_rgb(248, 113, 113),   // #F87171
+            warning: Color32::from_rgb(245, 197, 24),        // #F5C518 WiS gold
+            reaction_star: Color32::from_rgb(245, 197, 24),  // #F5C518
+            code_bg: Color32::from_rgb(11, 11, 13),          // #0B0B0D
+            link_text: Color32::from_rgb(245, 197, 24),      // #F5C518
+            primary_fg: Color32::from_rgb(11, 11, 13),       // dark text on the white accent
+            bubble_out_bg: Color32::from_rgb(44, 44, 51),    // #2C2C33
+            bubble_out_text: Color32::from_rgb(245, 245, 247), // #F5F5F7
+            bubble_out_meta: Color32::from_rgb(168, 168, 176), // #A8A8B0
+            bubble_in_bg: Color32::from_rgb(28, 28, 32),     // #1C1C20
+            bubble_in_border: Color32::from_rgb(44, 44, 50), // #2C2C32
+            bubble_in_text: Color32::from_rgb(245, 245, 247), // #F5F5F7
+            bubble_in_meta: Color32::from_rgb(154, 154, 162), // #9A9AA2
         }
     }
 
     pub(super) fn light() -> Self {
-        // Zalo PC Light + layered surface depth + WCAG 2.1 AA contrast (>= 4.5:1)
+        // WiS light: soft neutral grays, near-black accent, dark-gold highlights.
         Self {
             is_dark: false,
-            bg_app: Color32::from_rgb(248, 250, 252),         // #F8FAFC
-            bg_sidebar: Color32::from_rgb(248, 250, 252),     // #F8FAFC
-            bg_chat_canvas: Color32::from_rgb(235, 240, 247), // #EBF0F7
-            bg_elevated: Color32::WHITE,                      // #FFFFFF
-            bg_hover: Color32::from_rgb(237, 242, 247),       // #EDF2F7
-            bg_selected: Color32::from_rgb(229, 241, 255),    // #E5F1FF
-            bg_input: Color32::WHITE,                         // #FFFFFF
-            bg_input_track: Color32::from_rgb(230, 236, 245), // #E6ECF5 segmented track
-            border: Color32::from_rgb(203, 213, 225),         // #CBD5E1
-            text_primary: Color32::from_rgb(15, 23, 42),      // #0F172A
-            text_secondary: Color32::from_rgb(71, 85, 105),   // #475569
-            text_muted: Color32::from_rgb(92, 100, 112),      // #5C6470 (5.22-5.98:1)
-            primary: Color32::from_rgb(0, 104, 255),          // #0068FF (4.75:1 with white)
-            primary_hover: Color32::from_rgb(0, 85, 212),     // #0055D4 (5.65:1 on #E5F1FF)
-            accent_online: Color32::from_rgb(4, 120, 87),     // #047857 (4.79-5.48:1)
-            danger: Color32::from_rgb(195, 24, 24),           // #C31818 (5.30-6.06:1)
-            danger_text: Color32::from_rgb(195, 24, 24),      // #C31818
-            warning: Color32::from_rgb(154, 91, 0),           // #9A5B00 (4.74-5.43:1)
-            reaction_star: Color32::from_rgb(154, 91, 0),     // #9A5B00
-            code_bg: Color32::from_rgb(241, 245, 249),        // #F1F5F9
-            link_text: Color32::from_rgb(0, 85, 212),         // #0055D4
+            bg_app: Color32::from_rgb(245, 245, 247),        // #F5F5F7
+            bg_sidebar: Color32::from_rgb(239, 239, 242),    // #EFEFF2
+            bg_chat_canvas: Color32::from_rgb(235, 235, 239), // #EBEBEF
+            bg_elevated: Color32::WHITE,
+            bg_hover: Color32::from_rgb(230, 230, 234),      // #E6E6EA
+            bg_selected: Color32::from_rgb(222, 222, 228),   // #DEDEE4
+            bg_input: Color32::WHITE,
+            bg_input_track: Color32::from_rgb(228, 228, 233), // #E4E4E9
+            border: Color32::from_rgb(210, 210, 216),        // #D2D2D8
+            text_primary: Color32::from_rgb(17, 17, 19),     // #111113
+            text_secondary: Color32::from_rgb(69, 69, 77),   // #45454D
+            text_muted: Color32::from_rgb(92, 92, 100),      // #5C5C64 (>= 5.2:1)
+            primary: Color32::from_rgb(17, 17, 19),          // #111113 near-black accent
+            primary_hover: Color32::from_rgb(44, 44, 51),    // #2C2C33
+            accent_online: Color32::from_rgb(4, 120, 87),    // #047857
+            danger: Color32::from_rgb(195, 24, 24),          // #C31818
+            danger_text: Color32::from_rgb(195, 24, 24),
+            warning: Color32::from_rgb(138, 100, 0),         // #8A6400 dark gold
+            reaction_star: Color32::from_rgb(181, 137, 0),   // #B58900
+            code_bg: Color32::from_rgb(239, 239, 242),       // #EFEFF2
+            link_text: Color32::from_rgb(138, 100, 0),       // #8A6400 (5.3:1 on white)
             primary_fg: Color32::WHITE,
-            bubble_out_bg: Color32::from_rgb(229, 239, 255),  // #E5EFFF
-            bubble_out_text: Color32::from_rgb(15, 23, 42),   // #0F172A
-            bubble_out_meta: Color32::from_rgb(67, 88, 117),  // #435875 (6.27:1)
-            bubble_in_bg: Color32::WHITE,                     // #FFFFFF
-            bubble_in_border: Color32::from_rgb(216, 224, 236), // #D8E0EC
-            bubble_in_text: Color32::from_rgb(15, 23, 42),    // #0F172A
-            bubble_in_meta: Color32::from_rgb(92, 100, 112),  // #5C6470 (5.98:1)
+            bubble_out_bg: Color32::from_rgb(226, 226, 232), // #E2E2E8
+            bubble_out_text: Color32::from_rgb(17, 17, 19),
+            bubble_out_meta: Color32::from_rgb(76, 76, 85),  // #4C4C55
+            bubble_in_bg: Color32::WHITE,
+            bubble_in_border: Color32::from_rgb(220, 220, 226), // #DCDCE2
+            bubble_in_text: Color32::from_rgb(17, 17, 19),
+            bubble_in_meta: Color32::from_rgb(92, 92, 100),  // #5C5C64
         }
     }
 

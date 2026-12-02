@@ -274,6 +274,7 @@ impl VoiceRecorder {
     /// thiết bị bận) trả `Err` message thân thiện để GUI toast — không panic.
     pub fn start() -> Result<Self> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        ensure_audio_device_owner();
         let host = cpal::default_host();
         let input_dev = host.default_input_device().ok_or_else(|| {
             anyhow::anyhow!("Không tìm thấy micro trên máy. Hãy cắm micro rồi thử lại.")
@@ -554,6 +555,7 @@ pub fn encode_mono_aac_16k(
 }
 
 fn run_pass_through(stop: Arc<AtomicBool>) -> Result<()> {
+    ensure_audio_device_owner();
     let host = cpal::default_host();
     let input_dev = host
         .default_input_device()
@@ -619,26 +621,421 @@ fn run_pass_through(stop: Arc<AtomicBool>) -> Result<()> {
 
 /// List available input (microphone) device names.
 pub fn list_input_devices() -> Result<Vec<String>> {
-    let host = cpal::default_host();
-    let mut out = Vec::new();
-    for d in host.input_devices()? {
-        if let Ok(name) = d.name() {
-            out.push(name);
-        }
-    }
-    Ok(out)
+    enumerate_device_names(true).ok_or_else(|| anyhow::anyhow!("audio device enumeration failed"))
 }
 
 /// List available output (speaker) device names.
 pub fn list_output_devices() -> Result<Vec<String>> {
+    enumerate_device_names(false).ok_or_else(|| anyhow::anyhow!("audio device enumeration failed"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audio device owner thread (#170)
+// ---------------------------------------------------------------------------------------------
+
+/// Job executed on the audio device owner thread.
+type DeviceJob = Box<dyn FnOnce() + Send + 'static>;
+
+static AUDIO_DEVICE_THREAD: std::sync::OnceLock<Option<std::sync::mpsc::Sender<DeviceJob>>> =
+    std::sync::OnceLock::new();
+
+/// Returns the job queue of the process-lifetime audio device owner thread, spawning it once.
+///
+/// cpal's WASAPI backend creates its `IMMDeviceEnumerator` once per process (a `OnceLock`) inside the
+/// single-threaded COM apartment of whichever thread asks first, and that thread's apartment is torn
+/// down (`CoUninitialize`) when the thread exits. Before this owner thread existed, the first thread to
+/// touch cpal was a short-lived device scan or the call media thread, so after the first scan/call the
+/// enumerator belonged to a dead apartment: refreshes could fail or return nothing and newly plugged
+/// headsets did not appear until the app restarted (#170). This thread touches cpal first, never exits,
+/// and runs every enumeration, so device queries always go through a live apartment.
+fn audio_device_thread() -> Option<&'static std::sync::mpsc::Sender<DeviceJob>> {
+    AUDIO_DEVICE_THREAD
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<DeviceJob>();
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let spawned = thread::Builder::new()
+                .name("audio-device-owner".into())
+                .spawn(move || {
+                    let _ = std::panic::catch_unwind(|| {
+                        // Forces cpal to create its device enumerator on this thread.
+                        let host = cpal::default_host();
+                        let _ = host.default_input_device();
+                        let _ = host.default_output_device();
+                    });
+                    let _ = ready_tx.send(());
+                    while let Ok(job) = rx.recv() {
+                        // cpal unwraps COM results inside its device iterator; a panicking job must
+                        // not kill this thread (and with it the enumerator's apartment).
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                });
+            match spawned {
+                Ok(_) => {
+                    let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
+                    Some(tx)
+                }
+                Err(_) => None,
+            }
+        })
+        .as_ref()
+}
+
+/// Make sure the audio device owner thread exists before any other thread touches cpal.
+/// Every cpal entry point in `audio.rs` / `media.rs` calls this first.
+pub(crate) fn ensure_audio_device_owner() {
+    let _ = audio_device_thread();
+}
+
+/// Run `f` on the audio device owner thread and wait up to `timeout` for its result.
+/// Returns `None` on timeout, on a panic inside `f`, or when the owner thread could not be spawned
+/// (then `f` runs inline).
+pub(crate) fn run_on_audio_device_thread<R, F>(timeout: std::time::Duration, f: F) -> Option<R>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    let Some(jobs) = audio_device_thread() else {
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok();
+    };
+    let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<R>(1);
+    let job: DeviceJob = Box::new(move || {
+        let _ = res_tx.send(f());
+    });
+    jobs.send(job).ok()?;
+    res_rx.recv_timeout(timeout).ok()
+}
+
+/// Fresh list of input (`true`) or output (`false`) device names, re-queried from the OS on every call.
+/// `None` when enumeration failed, so callers can keep their previous list instead of showing nothing.
+pub(crate) fn enumerate_device_names(input: bool) -> Option<Vec<String>> {
+    run_on_audio_device_thread(std::time::Duration::from_secs(4), move || {
+        let host = cpal::default_host();
+        let devs = if input {
+            host.input_devices().ok()?
+        } else {
+            host.output_devices().ok()?
+        };
+        let mut out: Vec<String> = Vec::new();
+        for d in devs {
+            if let Ok(name) = d.name() {
+                let name = name.trim().to_string();
+                if !name.is_empty() && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        Some(out)
+    })
+    .flatten()
+}
+
+/// Resolve the cpal device for a call stream: the device named `preferred` (trimmed) when present,
+/// otherwise the system default. The bool is `true` when the preferred device was found.
+pub(crate) fn resolve_call_device(input: bool, preferred: &str) -> Option<(cpal::Device, bool)> {
+    let preferred = preferred.trim().to_string();
+    run_on_audio_device_thread(std::time::Duration::from_secs(4), move || {
+        let host = cpal::default_host();
+        if !preferred.is_empty() {
+            let matches = |d: &cpal::Device| d.name().map(|n| n.trim() == preferred).unwrap_or(false);
+            let found = if input {
+                host.input_devices().ok().and_then(|mut ds| ds.find(matches))
+            } else {
+                host.output_devices().ok().and_then(|mut ds| ds.find(matches))
+            };
+            if let Some(d) = found {
+                return Some((d, true));
+            }
+        }
+        let d = if input {
+            host.default_input_device()
+        } else {
+            host.default_output_device()
+        };
+        d.map(|d| (d, false))
+    })
+    .flatten()
+}
+
+/// Run `f` on the audio device owner thread without waiting; the result arrives on the returned channel.
+pub(crate) fn spawn_on_audio_device_thread<R, F>(f: F) -> Option<std::sync::mpsc::Receiver<R>>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    let jobs = audio_device_thread()?;
+    let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<R>(1);
+    let job: DeviceJob = Box::new(move || {
+        let _ = res_tx.send(f());
+    });
+    jobs.send(job).ok()?;
+    Some(res_rx)
+}
+
+/// Name of the system default input (`true`) or output (`false`) device, queried on the calling thread.
+/// Only call this from a job running on the audio device owner thread.
+pub(crate) fn default_device_name_here(input: bool) -> Option<String> {
     let host = cpal::default_host();
-    let mut out = Vec::new();
-    for d in host.output_devices()? {
-        if let Ok(name) = d.name() {
-            out.push(name);
+    let d = if input {
+        host.default_input_device()
+    } else {
+        host.default_output_device()
+    };
+    d.and_then(|d| d.name().ok()).map(|n| n.trim().to_string())
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Band-limited resampler (#160)
+// ---------------------------------------------------------------------------------------------
+
+/// Zero crossings of the sinc kernel on each side, measured at the filter cutoff.
+const SINC_ZERO_CROSSINGS: f64 = 12.0;
+/// Sub-sample phases in the precomputed kernel table (linearly interpolated in between).
+const SINC_PHASES: usize = 256;
+/// Passband edge as a fraction of the lower Nyquist frequency (the rest is the transition band).
+const SINC_PASSBAND: f64 = 0.92;
+
+/// Streaming windowed-sinc resampler with a polyphase kernel table.
+///
+/// Replaces the call path's nearest-neighbour decimation (48 kHz -> 16 kHz without an anti-alias
+/// filter folded everything between 8 and 24 kHz back into the voice band) and zero-order-hold
+/// upsampling (which left images of the 16 kHz signal in the speaker output). Phase is carried across
+/// calls, so arbitrary chunk sizes (cpal callback buffers) give one continuous signal.
+pub(crate) struct SincResampler {
+    in_rate: u32,
+    out_rate: u32,
+    /// Input samples advanced per output sample (`in_rate / out_rate`).
+    step: f64,
+    /// Kernel half-length in input samples.
+    half: usize,
+    /// `SINC_PHASES + 1` rows of `2 * half` taps.
+    table: Vec<f32>,
+    /// Pending input, starting with `half - 1` history samples.
+    buf: Vec<f32>,
+    /// Position of the next output sample in `buf` coordinates.
+    pos: f64,
+}
+
+impl SincResampler {
+    pub(crate) fn new(in_rate: u32, out_rate: u32) -> Self {
+        let in_rate = in_rate.max(1);
+        let out_rate = out_rate.max(1);
+        let ratio = out_rate as f64 / in_rate as f64;
+        // Cutoff relative to the input Nyquist frequency.
+        let cutoff = ratio.min(1.0) * SINC_PASSBAND;
+        let half = ((SINC_ZERO_CROSSINGS / cutoff).ceil() as usize).clamp(4, 256);
+        let taps = 2 * half;
+        let mut table = vec![0f32; (SINC_PHASES + 1) * taps];
+        let mut vals = vec![0f64; taps];
+        for p in 0..=SINC_PHASES {
+            let frac = p as f64 / SINC_PHASES as f64;
+            let mut sum = 0.0f64;
+            for (j, v) in vals.iter_mut().enumerate() {
+                // Distance from the output instant to input sample `i0 - (half - 1) + j`.
+                let x = (half as f64 - 1.0) - j as f64 + frac;
+                let u = x / half as f64;
+                let w = if u.abs() >= 1.0 {
+                    0.0
+                } else {
+                    // Blackman window.
+                    0.42 + 0.5 * (std::f64::consts::PI * u).cos()
+                        + 0.08 * (2.0 * std::f64::consts::PI * u).cos()
+                };
+                let arg = cutoff * x;
+                let sinc = if arg.abs() < 1e-12 {
+                    1.0
+                } else {
+                    (std::f64::consts::PI * arg).sin() / (std::f64::consts::PI * arg)
+                };
+                *v = cutoff * sinc * w;
+                sum += *v;
+            }
+            // Unity DC gain for every phase.
+            let norm = if sum.abs() > 1e-12 { 1.0 / sum } else { 1.0 };
+            for (dst, v) in table[p * taps..(p + 1) * taps].iter_mut().zip(vals.iter()) {
+                *dst = (v * norm) as f32;
+            }
+        }
+        Self {
+            in_rate,
+            out_rate,
+            step: in_rate as f64 / out_rate as f64,
+            half,
+            table,
+            buf: vec![0f32; half - 1],
+            pos: (half - 1) as f64,
         }
     }
-    Ok(out)
+
+    pub(crate) fn out_rate(&self) -> u32 {
+        self.out_rate
+    }
+
+    /// Drop pending input and history.
+    #[cfg(test)]
+    pub(crate) fn reset(&mut self) {
+        self.buf.clear();
+        self.buf.resize(self.half - 1, 0.0);
+        self.pos = (self.half - 1) as f64;
+    }
+
+    /// Push mono `input` at `in_rate`; append every complete output sample at `out_rate` to `out`.
+    pub(crate) fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if self.in_rate == self.out_rate {
+            out.extend_from_slice(input);
+            return;
+        }
+        self.buf.extend_from_slice(input);
+        let taps = 2 * self.half;
+        let len = self.buf.len();
+        out.reserve((input.len() as f64 / self.step) as usize + 2);
+        loop {
+            let i0 = self.pos as usize;
+            if i0 + self.half >= len {
+                break;
+            }
+            let frac = self.pos - i0 as f64;
+            let phase_f = frac * SINC_PHASES as f64;
+            let p = (phase_f as usize).min(SINC_PHASES - 1);
+            let a = (phase_f - p as f64) as f32;
+            let start = i0 + 1 - self.half;
+            let src = &self.buf[start..start + taps];
+            let row0 = &self.table[p * taps..(p + 1) * taps];
+            let row1 = &self.table[(p + 1) * taps..(p + 2) * taps];
+            let mut acc0 = 0f32;
+            let mut acc1 = 0f32;
+            for ((s, k0), k1) in src.iter().zip(row0).zip(row1) {
+                acc0 += s * k0;
+                acc1 += s * k1;
+            }
+            out.push(acc0 + (acc1 - acc0) * a);
+            self.pos += self.step;
+        }
+        // Keep `half - 1` samples of history before the next output position.
+        let keep_from = (self.pos as usize)
+            .saturating_sub(self.half - 1)
+            .min(self.buf.len());
+        if keep_from > 0 {
+            self.buf.drain(..keep_from);
+            self.pos -= keep_from as f64;
+        }
+    }
+}
+
+/// First-order DC blocker (high-pass around 60 Hz) for the call microphone path. Cheap headset and
+/// laptop mics often carry a DC offset or rumble that Opus would otherwise spend bits on.
+pub(crate) struct DcBlocker {
+    x1: f32,
+    y1: f32,
+    r: f32,
+}
+
+impl DcBlocker {
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        let fc = 60.0f32;
+        let r = (1.0 - 2.0 * std::f32::consts::PI * fc / sample_rate.max(1) as f32).clamp(0.9, 0.9999);
+        Self { x1: 0.0, y1: 0.0, r }
+    }
+
+    pub(crate) fn process(&mut self, buf: &mut [f32]) {
+        for s in buf.iter_mut() {
+            let y = *s - self.x1 + self.r * self.y1;
+            self.x1 = *s;
+            self.y1 = if y.is_finite() { y } else { 0.0 };
+            *s = self.y1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Playout buffer (#160 underruns, #206 unbounded growth)
+// ---------------------------------------------------------------------------------------------
+
+/// Mono playout queue between the decoder (media thread) and the speaker callback.
+///
+/// The old output path appended decoded PCM to an unbounded `Vec` (latency and memory grew without limit
+/// whenever the speaker clock ran slower than the sender) and played from the very first sample, so each
+/// small network hiccup was an audible gap/click. This queue waits for `prebuffer` samples before
+/// (re)starting playback, fades out on underrun and trims back to `trim_to` past `max_len`.
+pub(crate) struct PlayoutQueue {
+    q: std::collections::VecDeque<f32>,
+    prebuffer: usize,
+    max_len: usize,
+    trim_to: usize,
+    playing: bool,
+    /// Underruns (queue ran dry while playing).
+    pub(crate) underruns: u64,
+    /// Trims (queue grew past `max_len`).
+    pub(crate) trims: u64,
+}
+
+impl PlayoutQueue {
+    /// Queue for a device running at `rate` Hz: 60 ms prebuffer, 120 ms trim target, 300 ms cap.
+    pub(crate) fn new(rate: u32) -> Self {
+        let ms = |v: usize| (rate.max(1) as usize * v) / 1000;
+        Self::with_limits(ms(60), ms(120), ms(300))
+    }
+
+    pub(crate) fn with_limits(prebuffer: usize, trim_to: usize, max_len: usize) -> Self {
+        let max_len = max_len.max(1);
+        Self {
+            q: std::collections::VecDeque::with_capacity(max_len + 1024),
+            prebuffer: prebuffer.min(max_len),
+            max_len,
+            trim_to: trim_to.min(max_len),
+            playing: false,
+            underruns: 0,
+            trims: 0,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.q.len()
+    }
+
+    pub(crate) fn push(&mut self, samples: &[f32]) {
+        self.q.extend(
+            samples
+                .iter()
+                .map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }),
+        );
+        if self.q.len() > self.max_len {
+            let drop_n = self.q.len() - self.trim_to;
+            self.q.drain(..drop_n);
+            self.trims += 1;
+        }
+    }
+
+    /// Fill `out` (mono) for playback; returns how many queued (non-silence) samples were written.
+    pub(crate) fn pull(&mut self, out: &mut [f32]) -> usize {
+        if !self.playing {
+            if self.q.len() >= self.prebuffer.max(1) {
+                self.playing = true;
+            } else {
+                out.fill(0.0);
+                return 0;
+            }
+        }
+        let n = out.len().min(self.q.len());
+        for slot in out.iter_mut().take(n) {
+            *slot = self.q.pop_front().unwrap_or(0.0);
+        }
+        if n < out.len() {
+            // Underrun: short fade from the last sample instead of a hard step to zero.
+            let last = if n > 0 { out[n - 1] } else { 0.0 };
+            let fade = (out.len() - n).min(48);
+            for (i, slot) in out[n..].iter_mut().enumerate() {
+                *slot = if i < fade {
+                    last * (1.0 - (i + 1) as f32 / fade as f32)
+                } else {
+                    0.0
+                };
+            }
+            self.playing = false;
+            self.underruns += 1;
+        }
+        n
+    }
 }
 
 /// Open the default mic and speaker and run pass-through for `seconds` (smoke test).
@@ -647,4 +1044,186 @@ pub fn run_loopback(seconds: u64) -> Result<()> {
     std::thread::sleep(std::time::Duration::from_secs(seconds));
     drop(session);
     Ok(())
+}
+
+#[cfg(test)]
+mod call_dsp_tests {
+    use super::{DcBlocker, PlayoutQueue, SincResampler};
+
+    fn sine(rate: u32, freq: f32, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / rate as f32).sin() * 0.5)
+            .collect()
+    }
+
+    fn rms(v: &[f32]) -> f32 {
+        if v.is_empty() {
+            return 0.0;
+        }
+        (v.iter().map(|s| s * s).sum::<f32>() / v.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn resampler_output_length_tracks_ratio() {
+        for (inr, outr) in [(48_000u32, 16_000u32), (16_000, 48_000), (44_100, 16_000), (16_000, 44_100)] {
+            let mut r = SincResampler::new(inr, outr);
+            let mut out = Vec::new();
+            r.process(&vec![0.0; inr as usize], &mut out);
+            let expect = outr as f64;
+            let got = out.len() as f64;
+            // Only the kernel look-ahead (< 1% of a second) may still be pending.
+            assert!((expect - got).abs() / expect < 0.01, "{inr}->{outr}: {got} vs {expect}");
+        }
+    }
+
+    #[test]
+    fn resampler_same_rate_is_passthrough() {
+        let mut r = SincResampler::new(16_000, 16_000);
+        let input = sine(16_000, 440.0, 500);
+        let mut out = Vec::new();
+        r.process(&input, &mut out);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn downsample_keeps_voice_band_tone() {
+        let input = sine(48_000, 1_000.0, 48_000);
+        let mut r = SincResampler::new(48_000, 16_000);
+        let mut out = Vec::new();
+        r.process(&input, &mut out);
+        let ideal = sine(16_000, 1_000.0, out.len());
+        // Skip the start-up transient (zero history) and compare sample by sample.
+        let err: Vec<f32> = out[200..]
+            .iter()
+            .zip(&ideal[200..])
+            .map(|(a, b)| a - b)
+            .collect();
+        assert!(rms(&err) < 0.01, "rms error {}", rms(&err));
+    }
+
+    #[test]
+    fn downsample_rejects_out_of_band_tone() {
+        // 10 kHz is above the 8 kHz Nyquist of 16 kHz output: nearest-neighbour decimation aliased it to
+        // 6 kHz at full level, the band-limited resampler must remove it.
+        let input = sine(48_000, 10_000.0, 48_000);
+        let mut r = SincResampler::new(48_000, 16_000);
+        let mut out = Vec::new();
+        r.process(&input, &mut out);
+        let level = rms(&out[200..]);
+        assert!(level < 0.005, "alias level {level}");
+    }
+
+    #[test]
+    fn upsample_reconstructs_tone() {
+        let input = sine(16_000, 1_000.0, 16_000);
+        let mut r = SincResampler::new(16_000, 48_000);
+        let mut out = Vec::new();
+        r.process(&input, &mut out);
+        let ideal = sine(48_000, 1_000.0, out.len());
+        let err: Vec<f32> = out[600..]
+            .iter()
+            .zip(&ideal[600..])
+            .map(|(a, b)| a - b)
+            .collect();
+        assert!(rms(&err) < 0.01, "rms error {}", rms(&err));
+    }
+
+    #[test]
+    fn chunked_processing_matches_one_shot() {
+        let input = sine(44_100, 700.0, 9_000);
+        let mut one = SincResampler::new(44_100, 16_000);
+        let mut a = Vec::new();
+        one.process(&input, &mut a);
+        let mut chunked = SincResampler::new(44_100, 16_000);
+        let mut b = Vec::new();
+        let mut off = 0usize;
+        for (i, size) in [441usize, 7, 1000, 13, 2205].iter().cycle().enumerate() {
+            if off >= input.len() || i > 1000 {
+                break;
+            }
+            let end = (off + size).min(input.len());
+            chunked.process(&input[off..end], &mut b);
+            off = end;
+        }
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn resampler_reset_clears_history() {
+        let mut r = SincResampler::new(48_000, 16_000);
+        let mut out = Vec::new();
+        r.process(&vec![1.0; 4_800], &mut out);
+        r.reset();
+        out.clear();
+        r.process(&vec![0.0; 4_800], &mut out);
+        assert!(out.iter().all(|s| s.abs() < 1e-6));
+    }
+
+    #[test]
+    fn playout_waits_for_prebuffer_then_plays() {
+        let mut q = PlayoutQueue::with_limits(100, 200, 400);
+        let mut out = vec![1.0f32; 50];
+        q.push(&[0.5; 60]);
+        assert_eq!(q.pull(&mut out), 0);
+        assert!(out.iter().all(|s| *s == 0.0));
+        q.push(&[0.5; 60]);
+        assert_eq!(q.pull(&mut out), 50);
+        assert!(out.iter().all(|s| (*s - 0.5).abs() < 1e-6));
+        assert_eq!(q.len(), 70);
+    }
+
+    #[test]
+    fn playout_underrun_fades_and_rebuffers() {
+        let mut q = PlayoutQueue::with_limits(10, 20, 40);
+        q.push(&[0.8; 12]);
+        let mut out = vec![0.0f32; 30];
+        assert_eq!(q.pull(&mut out), 12);
+        assert_eq!(q.underruns, 1);
+        // Fade: monotonically decreasing magnitude after the last real sample, ending at silence.
+        assert!(out[12] < 0.8 && out[12] > 0.0);
+        assert_eq!(out[29], 0.0);
+        // Must wait for the prebuffer again.
+        q.push(&[0.8; 5]);
+        assert_eq!(q.pull(&mut out[..4]), 0);
+    }
+
+    #[test]
+    fn playout_is_bounded() {
+        let mut q = PlayoutQueue::with_limits(10, 100, 200);
+        for _ in 0..100 {
+            q.push(&[0.1; 37]);
+        }
+        assert!(q.len() <= 200);
+        assert!(q.trims > 0);
+        q.push(&[f32::NAN, f32::INFINITY]);
+        let mut out = vec![0.0f32; q.len()];
+        q.pull(&mut out);
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    /// Needs real audio hardware: run with `cargo test --lib -- --ignored device_enumeration`.
+    #[test]
+    #[ignore]
+    fn device_enumeration_survives_thread_exit() {
+        // The first enumeration happens on a short-lived thread, like the old device scan did.
+        let first = std::thread::spawn(|| super::enumerate_device_names(true))
+            .join()
+            .expect("scan thread");
+        let second = std::thread::spawn(|| super::enumerate_device_names(true))
+            .join()
+            .expect("scan thread");
+        assert!(first.is_some() && second.is_some());
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn dc_blocker_removes_offset() {
+        let mut dc = DcBlocker::new(16_000);
+        let mut buf = vec![0.3f32; 16_000];
+        dc.process(&mut buf);
+        assert!(buf[15_999].abs() < 0.01, "residual {}", buf[15_999]);
+    }
 }

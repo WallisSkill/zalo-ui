@@ -1,13 +1,13 @@
 [package]
-name = "ctdozlite"
+name = "wiszalo"
 version = "0.1.5"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
-description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
+description = "WiS Zalo - lightweight native Zalo desktop client written in Rust (fork of ctdozlite)"
 homepage = "https://ctdozlite.ctdo.net/"
 repository = "https://github.com/ctdoteam1110/ctdozlite"
 license = "MIT OR Apache-2.0"
-default-run = "ctdozlite"
+default-run = "wiszalo"
 
 [patch.crates-io]
 egui-winit = { path = "vendor/egui-winit" }
@@ -75,7 +75,7 @@ name = "zalo_rust"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ctdozlite"
+name = "wiszalo"
 path = "src/main.rs"
 
 [[bin]]

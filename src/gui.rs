@@ -24,6 +24,7 @@ use crate::session::Session;
 mod app_lock_ui;
 pub(crate) mod attachments;
 mod color_emoji;
+mod intro;
 pub(crate) mod messages;
 mod modals;
 mod poll_card;
@@ -38,8 +39,9 @@ pub(crate) mod worker;
 pub(crate) mod workspace;
 
 pub use messages::{
-    compute_video_thumb_size, cover_uv_for, image_file_preview_size, media_source_size,
-    parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size, InlineMdRun,
+    compute_video_thumb_size, cover_uv_for, debounce_paste_trigger, image_file_preview_size,
+    media_source_size, parse_inline_md_runs, parse_inline_md_runs_for_message,
+    photo_display_size, InlineMdRun,
 };
 use messages::*;
 use poll_card::*;
@@ -450,7 +452,7 @@ mod win32_frameless {
         }
 
         // Prefer exact main window title lookup before falling back to active/size heuristics.
-        let by_title = find_thread_window_by_title("ctdozlite");
+        let by_title = find_thread_window_by_title("WiS Zalo");
         if by_title != 0 {
             return by_title;
         }
@@ -1064,7 +1066,8 @@ fn phone_sync_completion_message(
     };
     let phone_note = match phone_error {
         Some(err) => format!("Không đồng bộ được từ điện thoại: {err}"),
-        None => "Lịch sử điện thoại chưa được tải vào ứng dụng.".to_string(),
+        // Phone history arrives asynchronously (V2 batches / V1 backup) after this report.
+        None => "Đã gửi yêu cầu tới điện thoại; tin nhắn sẽ được nhập khi điện thoại gửi dữ liệu về.".to_string(),
     };
     let warning_note = warnings
         .first()
@@ -1958,6 +1961,8 @@ pub struct ZaloGuiApp {
     pending_texture_uploads: VecDeque<(String, egui::ColorImage)>,
     emoji_textures: HashMap<String, TextureHandle>,
     app_logo_texture: Option<TextureHandle>,
+    /// WiS Zalo startup intro overlay state.
+    intro: intro::IntroState,
     sticker_store_packs: Vec<crate::chat::StickerPackInfo>,
     sticker_store_loading: bool,
     sticker_store_attempted: bool,
@@ -2414,13 +2419,14 @@ impl ZaloGuiApp {
             sticker_picker_open: false,
             sticker_tab: StickerTab::Popular,
             sticker_textures: HashMap::new(),
-            texture_lru: crate::media_resources::ResourceLru::new(64 * 1024 * 1024),
+            texture_lru: crate::media_resources::ResourceLru::new(crate::media_resources::TEXTURE_BUDGET),
             last_frame_textures: HashSet::new(),
             loading_stickers: HashSet::new(),
             failed_stickers: HashMap::new(),
             pending_texture_uploads: VecDeque::new(),
             emoji_textures: load_default_emoji_textures(&cc.egui_ctx),
             app_logo_texture: load_app_logo_texture(&cc.egui_ctx),
+            intro: intro::IntroState::default(),
             sticker_store_packs: Vec::new(),
             sticker_store_loading: false,
             sticker_store_attempted: false,
@@ -3004,9 +3010,75 @@ fn enqueue_fetch_cmd(
     {
         return;
     }
-    loading_stickers.insert(key);
-    if let Some(tx) = WORKER_TX.get() {
-        let _ = tx.send(cmd);
+    // An unsent command would pin `key` in `loading_stickers` forever (#217).
+    let sent = WORKER_TX.get().is_some_and(|tx| tx.send(cmd).is_ok());
+    if sent {
+        INFLIGHT_FETCH_STARTED.with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                map.insert(key.clone(), std::time::Instant::now());
+            }
+        });
+        loading_stickers.insert(key);
+    }
+}
+
+/// A fetch with no `StickerImageReady`/`StickerImageFailed` after this long is treated as
+/// failed so the placeholder switches to retry instead of loading forever (#217).
+pub(crate) const INFLIGHT_FETCH_STALE_AFTER: Duration = Duration::from_secs(60);
+
+thread_local! {
+    /// Start time of each fetch queued through [`enqueue_fetch_cmd`].
+    static INFLIGHT_FETCH_STARTED: std::cell::RefCell<HashMap<String, std::time::Instant>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Returns the keys whose fetch has been in flight longer than `stale_after` and drops
+/// bookkeeping for keys that are no longer loading. Pure so it can be regression-tested.
+pub fn take_stale_inflight_fetches(
+    started: &mut HashMap<String, std::time::Instant>,
+    loading: &HashSet<String>,
+    failures: &HashMap<String, (u8, std::time::Instant)>,
+    now: std::time::Instant,
+    stale_after: Duration,
+) -> Vec<String> {
+    started.retain(|k, _| loading.contains(k));
+    let stale: Vec<String> = started
+        .iter()
+        .filter(|(k, &t0)| {
+            now.saturating_duration_since(t0) >= stale_after
+                // A failure recorded after the start means the worker already answered.
+                && failures.get(k.as_str()).is_none_or(|&(_, last)| last < t0)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in &stale {
+        started.remove(k);
+    }
+    stale
+}
+
+/// Converts silently lost fetches into ordinary retryable failures.
+fn expire_stale_inflight_fetches(
+    loading: &mut HashSet<String>,
+    failures: &mut HashMap<String, (u8, std::time::Instant)>,
+) {
+    let now = std::time::Instant::now();
+    let stale = INFLIGHT_FETCH_STARTED.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut map| {
+                take_stale_inflight_fetches(
+                    &mut map,
+                    loading,
+                    failures,
+                    now,
+                    INFLIGHT_FETCH_STALE_AFTER,
+                )
+            })
+            .unwrap_or_default()
+    });
+    for key in stale {
+        crate::logger::log_sync("image fetch produced no result in time; scheduling retry");
+        handle_sticker_fetch_failure(loading, failures, &key, now);
     }
 }
 
@@ -3832,9 +3904,9 @@ impl ZaloGuiApp {
         }
         let total_unread: usize = self.unread_counts.values().sum();
         let title = if total_unread > 0 {
-            format!("({total_unread}) ctdozlite")
+            format!("({total_unread}) WiS Zalo")
         } else {
-            "ctdozlite".to_string()
+            "WiS Zalo".to_string()
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
@@ -3894,6 +3966,7 @@ impl ZaloGuiApp {
         if self.windows_quit_ready {
             return;
         }
+        expire_stale_inflight_fetches(&mut self.loading_stickers, &mut self.failed_stickers);
         release_cooled_failed_stickers_with_elapsed(
             &mut self.loading_stickers,
             &self.failed_stickers,
@@ -4390,9 +4463,9 @@ impl ZaloGuiApp {
                         if notify || (parked && unread_changed) {
                             let total_unread: usize = self.unread_counts.values().sum();
                             let title = if total_unread > 0 {
-                                format!("({total_unread}) ctdozlite")
+                                format!("({total_unread}) WiS Zalo")
                             } else {
-                                "ctdozlite".to_string()
+                                "WiS Zalo".to_string()
                             };
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                         }
@@ -5227,6 +5300,8 @@ impl ZaloGuiApp {
                 GuiEvent::StickerImageReady { key, image } => {
                     self.failed_stickers.remove(&key);
                     if is_call_texture_key(&key) {
+                        // Frees the media thread's in-flight slot for this key (bounded video queue, #206).
+                        crate::media::ack_call_video_frame(&key);
                         self.upload_decoded_texture(ctx, key, image);
                     } else {
                         push_pending_texture_upload(&mut self.pending_texture_uploads, key, image);
@@ -6292,6 +6367,14 @@ impl eframe::App for ZaloGuiApp {
         self.update_frame(ctx, frame);
         if !ctx.will_discard() && !self.is_parked_in_windows_tray() {
             self.color_emoji.paint(ctx);
+            if !self.intro.is_done() {
+                intro::show(
+                    ctx,
+                    &mut self.intro,
+                    self.app_logo_texture.as_ref(),
+                    self.settings.animations_enabled,
+                );
+            }
         }
     }
 
@@ -7009,7 +7092,7 @@ impl ZaloGuiApp {
 
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("ctdozlite")
+                        RichText::new("WiS Zalo")
                             .color(pal.text_primary)
                             .size(13.5)
                             .strong(),

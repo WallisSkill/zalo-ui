@@ -28,6 +28,8 @@ static MIC_GAIN_PERCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 static MIC_LEVEL_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static REMOTE_AUDIO_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Bumped whenever the selected microphone changes, so a running call reopens its capture stream (#170).
+static MIC_DEVICE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Set real-time microphone input gain (`0..=200` percent, `100` = unity gain).
 pub fn set_mic_gain_percent(pct: u32) {
@@ -63,9 +65,23 @@ pub fn is_ignored_virtual_or_ir_device(name: &str) -> bool {
         || low.contains("depth camera")
         || low.starts_with("monitor of ")
 }
+/// Select the call microphone (`""` = system default). A running call switches to it within one
+/// media-loop tick (#170: the choice used to apply only to the next call).
 pub fn set_selected_mic_device(name: &str) {
-    if let Ok(mut g) = SELECTED_MIC_DEVICE.lock() {
-        *g = name.trim().to_string();
+    let name = name.trim().to_string();
+    let changed = match SELECTED_MIC_DEVICE.lock() {
+        Ok(mut g) => {
+            let changed = *g != name;
+            *g = name;
+            changed
+        }
+        Err(poisoned) => {
+            *poisoned.into_inner() = name;
+            true
+        }
+    };
+    if changed {
+        MIC_DEVICE_GEN.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -324,22 +340,35 @@ pub fn is_ffmpeg_available() -> bool {
     }
     ok
 }
-fn probe_media_devices_sync() -> (Vec<String>, Vec<String>) {
-    let mut mics = Vec::new();
-    let host = cpal::default_host();
-    if let Ok(devs) = host.input_devices() {
-        for d in devs {
-            if let Ok(name) = d.name() {
-                let trimmed = name.trim().to_string();
-                if !trimmed.is_empty()
-                    && !is_ignored_virtual_or_ir_device(&trimmed)
-                    && !mics.contains(&trimmed)
-                {
-                    mics.push(trimmed);
-                }
-            }
+/// Filter raw input device names for the mic picker (drops IR/virtual monitor devices and duplicates).
+fn filter_mic_names(raw: Vec<String>) -> Vec<String> {
+    let mut mics: Vec<String> = Vec::new();
+    for name in raw {
+        let trimmed = name.trim().to_string();
+        if !trimmed.is_empty()
+            && !is_ignored_virtual_or_ir_device(&trimmed)
+            && !mics.contains(&trimmed)
+        {
+            mics.push(trimmed);
         }
     }
+    mics
+}
+
+/// Re-enumerate mics (fresh OS query on the audio device owner thread) and cameras. When mic enumeration
+/// fails the previously cached mic list is kept instead of collapsing the picker to an empty list (#170).
+fn probe_media_devices_sync() -> (Vec<String>, Vec<String>) {
+    let mics = match crate::audio::enumerate_device_names(true) {
+        Some(raw) => filter_mic_names(raw),
+        None => {
+            crate::voip_log::line("AUDIO", "mic enumeration failed; keeping previous list");
+            CACHED_DEVICES
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|(m, _)| m.clone()))
+                .unwrap_or_default()
+        }
+    };
     let cams = enumerate_ffmpeg_cameras();
     (mics, cams)
 }
@@ -923,10 +952,6 @@ fn au_has_idr(au: &[u8]) -> bool {
     au_has_nal_type(au, &[5])
 }
 
-/// True if the access unit can start decoding: it carries an IDR slice (5) or an SPS (7).
-fn au_is_sync_point(au: &[u8]) -> bool {
-    au_has_nal_type(au, &[5, 7])
-}
 
 /// Split one Annex-B access unit into Zalo video payloads: `(pt, payload)` per RTP packet.
 /// Fits in one packet -> `(pt, au)`. Otherwise it is split evenly into `ceil(len / (max_payload - 2))` fragments;
@@ -966,45 +991,302 @@ fn packetize_zalo_au(au: &[u8], max_payload: usize) -> Vec<(u8, Vec<u8>)> {
         .collect()
 }
 
+/// Reassembly state of one incoming video stream (Zalo `0x1c` fragments / RFC 6184 FU-A).
+#[derive(Default)]
+struct VideoAssembler {
+    buf: Vec<u8>,
+    /// RTP sequence number of the last fragment appended to `buf`.
+    last_seq: Option<u16>,
+    /// Access units dropped because a fragment was missing.
+    dropped_aus: u32,
+}
+
 /// Feed one video RTP payload to the decoder channel. Dispatch is by content (unambiguous: RFC 6184
 /// never starts with byte `0x00` and never uses FU type 0): Annex-B access unit, Zalo fragment, else RFC 6184.
+///
+/// `seq` is the RTP sequence number when known. A gap between two fragments of the same access unit now
+/// drops that access unit (feeding a frame with a hole made ffmpeg emit garbage or nothing until the next
+/// keyframe). Returns `true` when an access unit was lost, so the caller can ask the peer for a keyframe.
 fn depacketize_h264(
     payload: &[u8],
-    frag_buf: &mut Vec<u8>,
+    seq: Option<u16>,
+    asm: &mut VideoAssembler,
     h264_tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
-) {
+) -> bool {
     if payload.is_empty() {
-        return;
+        return false;
     }
     if is_annexb(payload) {
-        frag_buf.clear();
+        // A pending fragmented access unit never got its last fragment.
+        let lost = !asm.buf.is_empty();
+        asm.buf.clear();
+        asm.last_seq = None;
         let _ = h264_tx.try_send(payload.to_vec());
-        return;
+        if lost {
+            asm.dropped_aus = asm.dropped_aus.saturating_add(1);
+        }
+        return lost;
     }
     if is_zalo_frag(payload) {
         let flags = payload[1];
         let body = &payload[2..];
         if flags & 0x80 != 0 {
-            frag_buf.clear();
-            frag_buf.extend_from_slice(body);
-        } else if !frag_buf.is_empty() {
-            frag_buf.extend_from_slice(body);
+            let lost = !asm.buf.is_empty();
+            asm.buf.clear();
+            asm.buf.extend_from_slice(body);
+            asm.last_seq = seq;
+            if lost {
+                asm.dropped_aus = asm.dropped_aus.saturating_add(1);
+            }
+        } else if asm.buf.is_empty() {
+            return true; // first fragment lost: drop the rest of this access unit
         } else {
-            return; // first fragment lost: drop the rest of this access unit
+            let contiguous = match (asm.last_seq, seq) {
+                (Some(prev), Some(cur)) => cur == prev.wrapping_add(1),
+                _ => true,
+            };
+            if !contiguous {
+                asm.buf.clear();
+                asm.last_seq = None;
+                asm.dropped_aus = asm.dropped_aus.saturating_add(1);
+                return true;
+            }
+            asm.buf.extend_from_slice(body);
+            asm.last_seq = seq;
         }
-        if frag_buf.len() > ZALO_FRAG_BUF_MAX {
-            frag_buf.clear();
-            return;
+        if asm.buf.len() > ZALO_FRAG_BUF_MAX {
+            asm.buf.clear();
+            asm.last_seq = None;
+            asm.dropped_aus = asm.dropped_aus.saturating_add(1);
+            return true;
         }
         if flags & 0x40 != 0 {
-            let done = std::mem::take(frag_buf);
+            let done = std::mem::take(&mut asm.buf);
+            asm.last_seq = None;
             if !done.is_empty() {
                 let _ = h264_tx.try_send(done);
             }
         }
-        return;
+        return false;
     }
-    depacketize_rfc6184_h264(payload, frag_buf, h264_tx);
+    depacketize_rfc6184_h264(payload, &mut asm.buf, h264_tx);
+    false
+}
+
+/// Video codec of an incoming stream, chosen by RTP payload type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoCodec {
+    H264,
+    H265,
+}
+
+impl VideoCodec {
+    fn as_u8(self) -> u8 {
+        match self {
+            VideoCodec::H264 => 0,
+            VideoCodec::H265 => 1,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        if v == 1 {
+            VideoCodec::H265
+        } else {
+            VideoCodec::H264
+        }
+    }
+
+    /// `ffmpeg -f` demuxer name.
+    fn ffmpeg_format(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "h264",
+            VideoCodec::H265 => "hevc",
+        }
+    }
+
+    /// Access unit delimiter written after every access unit fed to ffmpeg.
+    fn aud(self) -> &'static [u8] {
+        match self {
+            VideoCodec::H264 => H264_AUD,
+            VideoCodec::H265 => H265_AUD,
+        }
+    }
+}
+
+/// Payload types that carry peer video. From `libzrtc.so` (`RTPSender::SendOutgoingData` /
+/// `RTPReceiverVideo::ParseRtpPacket`, see `re-notes/08_video_call.md`): H.264 key/delta = 98/97,
+/// H.265 key/delta = 121/122, H.264 SVC key/delta = 126/125. `96` is kept from the original code.
+/// PT 125/126 were not routed to the decoder before, so an SVC stream (OpenH264SVC is one of the
+/// engine's encoders) was silently ignored (#170 part 2).
+fn is_video_pt(pt: u8) -> bool {
+    matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122 | 125 | 126)
+}
+
+/// Codec carried by a video payload type (H.265 for 121/122, H.264 otherwise).
+fn video_codec_for_pt(pt: u8) -> VideoCodec {
+    if matches!(pt, 121 | 122) {
+        VideoCodec::H265
+    } else {
+        VideoCodec::H264
+    }
+}
+
+/// HEVC access unit delimiter (`nal_unit_type = 35`, `pic_type = 2`).
+const H265_AUD: &[u8] = &[0, 0, 0, 1, 0x46, 0x01, 0x50];
+
+/// Classification of one NAL unit for decoder feeding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NalKind {
+    Vps,
+    Sps,
+    Pps,
+    /// IDR (H.264) / IRAP (H.265): decoding can start here.
+    Key,
+    Aud,
+    Sei,
+    Other,
+}
+
+fn classify_nal(codec: VideoCodec, nal: &[u8]) -> NalKind {
+    let Some(&h) = nal.first() else {
+        return NalKind::Other;
+    };
+    match codec {
+        VideoCodec::H264 => match h & 0x1F {
+            5 => NalKind::Key,
+            6 => NalKind::Sei,
+            7 => NalKind::Sps,
+            8 => NalKind::Pps,
+            9 => NalKind::Aud,
+            _ => NalKind::Other,
+        },
+        VideoCodec::H265 => match (h >> 1) & 0x3F {
+            16..=21 => NalKind::Key,
+            32 => NalKind::Vps,
+            33 => NalKind::Sps,
+            34 => NalKind::Pps,
+            35 => NalKind::Aud,
+            39 | 40 => NalKind::Sei,
+            _ => NalKind::Other,
+        },
+    }
+}
+
+/// Split an Annex-B buffer (3- or 4-byte start codes) into NAL units without start codes.
+fn split_annexb_nals(au: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    let mut i = 0usize;
+    let mut cur_start: Option<usize> = None;
+    while i + 3 <= au.len() {
+        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
+            if let Some(s) = cur_start {
+                // A 4-byte start code (or trailing_zero_8bits) leaves zero bytes after the NAL.
+                let mut e = i;
+                while e > s && au[e - 1] == 0 {
+                    e -= 1;
+                }
+                if e > s {
+                    nals.push(&au[s..e]);
+                }
+            }
+            cur_start = Some(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(s) = cur_start {
+        if au.len() > s {
+            nals.push(&au[s..]);
+        }
+    }
+    nals
+}
+
+/// Last parameter sets seen on an incoming stream. Hardware encoders (phones) may send SPS/PPS once, or
+/// in a separate access unit from the IDR; when that one was missed, or after an ffmpeg restart, every
+/// later IDR was fed alone and ffmpeg answered "non-existing PPS" forever (#170 part 2).
+#[derive(Default)]
+struct ParamSets {
+    vps: Vec<Vec<u8>>,
+    sps: Vec<Vec<u8>>,
+    pps: Vec<Vec<u8>>,
+}
+
+impl ParamSets {
+    const MAX_EACH: usize = 4;
+
+    fn remember(&mut self, kind: NalKind, nal: &[u8]) {
+        let list = match kind {
+            NalKind::Vps => &mut self.vps,
+            NalKind::Sps => &mut self.sps,
+            NalKind::Pps => &mut self.pps,
+            _ => return,
+        };
+        list.retain(|x| x.as_slice() != nal);
+        list.push(nal.to_vec());
+        if list.len() > Self::MAX_EACH {
+            list.remove(0);
+        }
+    }
+
+    fn complete(&self, codec: VideoCodec) -> bool {
+        !self.sps.is_empty()
+            && !self.pps.is_empty()
+            && (codec == VideoCodec::H264 || !self.vps.is_empty())
+    }
+
+    fn clear(&mut self) {
+        self.vps.clear();
+        self.sps.clear();
+        self.pps.clear();
+    }
+}
+
+/// One access unit ready for ffmpeg.
+struct PreparedAu {
+    /// Annex-B with 4-byte start codes, AUD (and H.264 SEI) removed, cached parameter sets prepended
+    /// to a keyframe that does not carry its own.
+    data: Vec<u8>,
+    is_key: bool,
+}
+
+fn prepare_video_au(codec: VideoCodec, au: &[u8], cache: &mut ParamSets) -> PreparedAu {
+    let nals = split_annexb_nals(au);
+    if nals.is_empty() {
+        return PreparedAu {
+            data: au.to_vec(),
+            is_key: false,
+        };
+    }
+    let mut body = Vec::with_capacity(au.len() + 16);
+    let (mut has_vps, mut has_sps, mut has_pps, mut is_key) = (false, false, false, false);
+    for nal in &nals {
+        let kind = classify_nal(codec, nal);
+        match kind {
+            NalKind::Aud => continue,
+            NalKind::Sei if codec == VideoCodec::H264 => continue,
+            NalKind::Vps => has_vps = true,
+            NalKind::Sps => has_sps = true,
+            NalKind::Pps => has_pps = true,
+            NalKind::Key => is_key = true,
+            _ => {}
+        }
+        cache.remember(kind, nal);
+        body.extend_from_slice(&[0, 0, 0, 1]);
+        body.extend_from_slice(nal);
+    }
+    let carries_params = has_sps && has_pps && (codec == VideoCodec::H264 || has_vps);
+    if is_key && !carries_params && cache.complete(codec) {
+        let mut data = Vec::with_capacity(body.len() + 256);
+        for ps in cache.vps.iter().chain(&cache.sps).chain(&cache.pps) {
+            data.extend_from_slice(&[0, 0, 0, 1]);
+            data.extend_from_slice(ps);
+        }
+        data.extend_from_slice(&body);
+        return PreparedAu { data, is_key };
+    }
+    PreparedAu { data: body, is_key }
 }
 
 /// RFC 6184 packetization of one NAL unit (header byte included, no start code).
@@ -1271,7 +1553,9 @@ fn spawn_camera_capture_thread(
                 continue;
             }
 
-            if !is_ffmpeg_available() {
+            // Only probe for ffmpeg when a capture process has to be (re)started: this used to run on
+            // every 8 KiB read of the camera stream (PATH/WinGet directory scans hundreds of times/s).
+            if child_opt.is_none() && !is_ffmpeg_available() {
                 if !warned_missing {
                     warned_missing = true;
                     crate::voip_log::line(
@@ -1667,13 +1951,74 @@ impl SrtpContext {
 
 pub(crate) type VideoFrameTx = crate::gui::GuiTx;
 
+/// Decoded call video frames sent to the GUI but not yet uploaded, per texture key, with the time of the
+/// last send. The GUI acknowledges each frame with [`ack_call_video_frame`].
+static CALL_FRAMES_IN_FLIGHT: Mutex<Option<std::collections::HashMap<String, (u32, std::time::Instant)>>> =
+    Mutex::new(None);
+/// Frames per key allowed in the GUI channel at once. Anything beyond is dropped at the source.
+const CALL_FRAMES_MAX_IN_FLIGHT: u32 = 2;
+/// Self-heal: if the GUI has not acknowledged anything for this long, assume the frames were consumed
+/// (or the window was torn down) and start sending again.
+const CALL_FRAMES_STALE_AFTER: Duration = Duration::from_millis(1500);
+
+/// Whether another frame for `key` may be queued to the GUI now; reserves a slot when it may.
+fn reserve_call_frame_slot(key: &str, now: std::time::Instant) -> bool {
+    let Ok(mut guard) = CALL_FRAMES_IN_FLIGHT.lock() else {
+        return true;
+    };
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    let entry = map.entry(key.to_string()).or_insert((0, now));
+    if entry.0 >= CALL_FRAMES_MAX_IN_FLIGHT && now.duration_since(entry.1) < CALL_FRAMES_STALE_AFTER {
+        return false;
+    }
+    if entry.0 >= CALL_FRAMES_MAX_IN_FLIGHT {
+        entry.0 = 0;
+    }
+    entry.0 += 1;
+    entry.1 = now;
+    true
+}
+
+/// Called by the GUI when it has taken a call video frame (`call_*` texture key) out of its event queue.
+pub fn ack_call_video_frame(key: &str) {
+    if let Ok(mut guard) = CALL_FRAMES_IN_FLIGHT.lock() {
+        if let Some(entry) = guard.as_mut().and_then(|m| m.get_mut(key)) {
+            entry.0 = entry.0.saturating_sub(1);
+        }
+    }
+}
+
+fn reset_call_frame_slots() {
+    if let Ok(mut guard) = CALL_FRAMES_IN_FLIGHT.lock() {
+        *guard = None;
+    }
+}
+
+/// Queue a decoded call video frame for the GUI.
+///
+/// Frames used to go into the unbounded GUI channel unconditionally: a 640x480 RGBA frame is 1.2 MB, so
+/// at 15-30 fps any UI stall (busy chat view, minimized window, modal) piled up tens of MB per second and
+/// then uploaded every stale frame as a texture in one go - a likely cause of the in-call crashes (#206).
+/// Now at most [`CALL_FRAMES_MAX_IN_FLIGHT`] frames per key are queued; newer frames are dropped until
+/// the GUI catches up (video only needs the latest frame).
 fn emit_sticker_image_ready(
     gui_tx: &VideoFrameTx,
     egui_ctx: &eframe::egui::Context,
     key: String,
     image: eframe::egui::ColorImage,
 ) {
-    let _ = gui_tx.send(crate::gui::GuiEvent::StickerImageReady { key, image });
+    if !reserve_call_frame_slot(&key, std::time::Instant::now()) {
+        return;
+    }
+    if gui_tx
+        .send(crate::gui::GuiEvent::StickerImageReady {
+            key: key.clone(),
+            image,
+        })
+        .is_err()
+    {
+        ack_call_video_frame(&key);
+    }
     egui_ctx.request_repaint();
 }
 
@@ -1896,6 +2241,600 @@ fn select_outbound_video_au(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Call audio devices (#170 device switching, #160 quality, #206 robustness)
+// ---------------------------------------------------------------------------------------------
+
+/// Name of the microphone the running call actually captures from (empty when none).
+static ACTIVE_MIC_NAME: Mutex<String> = Mutex::new(String::new());
+
+/// Microphone the running call is capturing from right now (empty outside calls or without a mic).
+/// The call window shows it when "system default" is selected.
+pub fn active_call_mic_name() -> String {
+    ACTIVE_MIC_NAME
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn set_active_mic_name(name: &str) {
+    if let Ok(mut g) = ACTIVE_MIC_NAME.lock() {
+        *g = name.to_string();
+    }
+}
+
+/// How often the media loop checks whether the system default input/output device changed.
+const DEFAULT_DEVICE_POLL: Duration = Duration::from_secs(2);
+/// Delay before reopening a device stream that failed (avoids a tight retry loop on a dead device).
+const DEVICE_RETRY_DELAY: Duration = Duration::from_millis(800);
+/// Cap of the 16 kHz capture backlog (200 ms): older audio is dropped instead of adding latency.
+const MIC_BACKLOG_MAX: usize = FRAME_SAMPLES * 10;
+
+/// Build a capture stream that downmixes every callback buffer to mono f32 (device rate) into `raw`.
+fn build_call_input_stream_typed<T>(
+    dev: &cpal::Device,
+    cfg: &cpal::StreamConfig,
+    raw: Arc<Mutex<VecDeque<f32>>>,
+    err_flag: Arc<AtomicBool>,
+) -> std::result::Result<cpal::Stream, cpal::BuildStreamError>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    let channels = (cfg.channels as usize).max(1);
+    // Half a second of device-rate audio; beyond that the media loop is not keeping up.
+    let cap = (cfg.sample_rate.0 as usize / 2).max(4096);
+    dev.build_input_stream(
+        cfg,
+        move |data: &[T], _: &cpal::InputCallbackInfo| {
+            let frames = data.len() / channels;
+            if frames == 0 {
+                return;
+            }
+            let Ok(mut q) = raw.lock() else {
+                return;
+            };
+            for frame in data.chunks_exact(channels) {
+                let mut sum = 0.0f32;
+                for s in frame {
+                    sum += s.to_sample::<f32>();
+                }
+                q.push_back(sum / channels as f32);
+            }
+            if q.len() > cap {
+                let drop_n = q.len() - cap;
+                q.drain(..drop_n);
+            }
+        },
+        move |e| {
+            err_flag.store(true, Ordering::Relaxed);
+            crate::voip_log::line("AUDIO", format!("input stream error: {e}"));
+        },
+        None,
+    )
+}
+
+/// Build a playback stream that pulls mono samples (device rate) from `queue` and copies them to
+/// every output channel.
+fn build_call_output_stream_typed<T>(
+    dev: &cpal::Device,
+    cfg: &cpal::StreamConfig,
+    queue: Arc<Mutex<crate::audio::PlayoutQueue>>,
+    err_flag: Arc<AtomicBool>,
+) -> std::result::Result<cpal::Stream, cpal::BuildStreamError>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let channels = (cfg.channels as usize).max(1);
+    let mut mono: Vec<f32> = Vec::with_capacity(4096);
+    dev.build_output_stream(
+        cfg,
+        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            let frames = data.len() / channels;
+            if mono.len() < frames {
+                mono.resize(frames, 0.0);
+            }
+            let buf = &mut mono[..frames];
+            match queue.lock() {
+                Ok(mut q) => {
+                    q.pull(buf);
+                }
+                Err(_) => buf.fill(0.0),
+            }
+            for (frame, v) in data.chunks_exact_mut(channels).zip(buf.iter()) {
+                let s = T::from_sample(*v);
+                for slot in frame {
+                    *slot = s;
+                }
+            }
+            // Trailing partial frame (never expected): silence.
+            let tail = frames * channels;
+            for slot in &mut data[tail..] {
+                *slot = T::EQUILIBRIUM;
+            }
+        },
+        move |e| {
+            err_flag.store(true, Ordering::Relaxed);
+            crate::voip_log::line("AUDIO", format!("output stream error: {e}"));
+        },
+        None,
+    )
+}
+
+/// Open a capture stream on `dev` with its default config, whatever its sample format.
+/// The old code always built an `f32` stream, so a mic whose default format is `i16` failed to open
+/// and the whole media loop (audio *and* video) returned at call start.
+fn open_call_input(
+    dev: &cpal::Device,
+    raw: Arc<Mutex<VecDeque<f32>>>,
+    err_flag: Arc<AtomicBool>,
+) -> std::result::Result<(cpal::Stream, u32, String), String> {
+    let sup = dev.default_input_config().map_err(|e| e.to_string())?;
+    let fmt = sup.sample_format();
+    let cfg: cpal::StreamConfig = sup.into();
+    let rate = cfg.sample_rate.0.max(1);
+    let desc = format!("{rate}Hz/{}ch/{fmt:?}", cfg.channels);
+    let stream = match fmt {
+        cpal::SampleFormat::F32 => build_call_input_stream_typed::<f32>(dev, &cfg, raw, err_flag),
+        cpal::SampleFormat::I16 => build_call_input_stream_typed::<i16>(dev, &cfg, raw, err_flag),
+        cpal::SampleFormat::U16 => build_call_input_stream_typed::<u16>(dev, &cfg, raw, err_flag),
+        cpal::SampleFormat::I32 => build_call_input_stream_typed::<i32>(dev, &cfg, raw, err_flag),
+        cpal::SampleFormat::U8 => build_call_input_stream_typed::<u8>(dev, &cfg, raw, err_flag),
+        cpal::SampleFormat::I8 => build_call_input_stream_typed::<i8>(dev, &cfg, raw, err_flag),
+        cpal::SampleFormat::F64 => build_call_input_stream_typed::<f64>(dev, &cfg, raw, err_flag),
+        other => return Err(format!("unsupported input sample format {other:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok((stream, rate, desc))
+}
+
+/// Open a playback stream on `dev` with its default config, whatever its sample format.
+fn open_call_output(
+    dev: &cpal::Device,
+    queue: Arc<Mutex<crate::audio::PlayoutQueue>>,
+    err_flag: Arc<AtomicBool>,
+) -> std::result::Result<(cpal::Stream, u32, String), String> {
+    let sup = dev.default_output_config().map_err(|e| e.to_string())?;
+    let fmt = sup.sample_format();
+    let cfg: cpal::StreamConfig = sup.into();
+    let rate = cfg.sample_rate.0.max(1);
+    let desc = format!("{rate}Hz/{}ch/{fmt:?}", cfg.channels);
+    let stream = match fmt {
+        cpal::SampleFormat::F32 => build_call_output_stream_typed::<f32>(dev, &cfg, queue, err_flag),
+        cpal::SampleFormat::I16 => build_call_output_stream_typed::<i16>(dev, &cfg, queue, err_flag),
+        cpal::SampleFormat::U16 => build_call_output_stream_typed::<u16>(dev, &cfg, queue, err_flag),
+        cpal::SampleFormat::I32 => build_call_output_stream_typed::<i32>(dev, &cfg, queue, err_flag),
+        cpal::SampleFormat::U8 => build_call_output_stream_typed::<u8>(dev, &cfg, queue, err_flag),
+        cpal::SampleFormat::I8 => build_call_output_stream_typed::<i8>(dev, &cfg, queue, err_flag),
+        cpal::SampleFormat::F64 => build_call_output_stream_typed::<f64>(dev, &cfg, queue, err_flag),
+        other => return Err(format!("unsupported output sample format {other:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok((stream, rate, desc))
+}
+
+struct CallInput {
+    _stream: cpal::Stream,
+    name: String,
+    /// Opened as the system default (no explicit pick, or the pick is unplugged).
+    follows_default: bool,
+    resampler: crate::audio::SincResampler,
+}
+
+struct CallOutput {
+    _stream: cpal::Stream,
+    name: String,
+    resampler: crate::audio::SincResampler,
+}
+
+/// Mic and speaker streams of one call. Owned by the media loop thread (cpal streams are not `Send`);
+/// both can be reopened at any time: when the user picks another mic, when a stream reports an error
+/// (device unplugged), or when the system default device changes (headset plugged in).
+struct CallAudioIo {
+    input: Option<CallInput>,
+    output: Option<CallOutput>,
+    /// Mono capture at the input device rate, filled by the cpal callback.
+    in_raw: Arc<Mutex<VecDeque<f32>>>,
+    /// Playout queue at the output device rate, drained by the cpal callback.
+    out_queue: Arc<Mutex<crate::audio::PlayoutQueue>>,
+    in_err: Arc<AtomicBool>,
+    out_err: Arc<AtomicBool>,
+    /// Capture already resampled to 16 kHz, waiting to be cut into 20 ms frames.
+    mic_16k: VecDeque<f32>,
+    dc: crate::audio::DcBlocker,
+    scratch_raw: Vec<f32>,
+    scratch_rs: Vec<f32>,
+    mic_gen: u64,
+    retry_input_at: Option<std::time::Instant>,
+    retry_output_at: Option<std::time::Instant>,
+    last_default_poll: std::time::Instant,
+    /// Pending asynchronous "default device names" query (input, output).
+    default_query: Option<std::sync::mpsc::Receiver<(Option<String>, Option<String>)>>,
+    gui_tx: Option<crate::gui::GuiTx>,
+}
+
+impl CallAudioIo {
+    fn new(gui_tx: Option<crate::gui::GuiTx>) -> Self {
+        Self {
+            input: None,
+            output: None,
+            in_raw: Arc::new(Mutex::new(VecDeque::with_capacity(48_000))),
+            out_queue: Arc::new(Mutex::new(crate::audio::PlayoutQueue::new(48_000))),
+            in_err: Arc::new(AtomicBool::new(false)),
+            out_err: Arc::new(AtomicBool::new(false)),
+            mic_16k: VecDeque::with_capacity(MIC_BACKLOG_MAX + FRAME_SAMPLES),
+            dc: crate::audio::DcBlocker::new(SAMPLE_RATE),
+            scratch_raw: Vec::with_capacity(8192),
+            scratch_rs: Vec::with_capacity(8192),
+            mic_gen: MIC_DEVICE_GEN.load(Ordering::SeqCst),
+            retry_input_at: None,
+            retry_output_at: None,
+            last_default_poll: std::time::Instant::now(),
+            default_query: None,
+            gui_tx,
+        }
+    }
+
+    fn notify(&self, text: String) {
+        if let Some(tx) = &self.gui_tx {
+            let _ = tx.send(crate::gui::GuiEvent::StatusUpdate(text));
+        }
+    }
+
+    /// (Re)open the capture stream on the selected mic, falling back to the system default.
+    fn open_input(&mut self, announce: bool) {
+        self.input = None; // stop the old stream before opening the next one
+        self.in_err.store(false, Ordering::Relaxed);
+        if let Ok(mut q) = self.in_raw.lock() {
+            q.clear();
+        }
+        self.mic_16k.clear();
+        let preferred = selected_mic_device();
+        let mut candidates: Vec<(cpal::Device, bool)> = Vec::new();
+        if let Some(found) = crate::audio::resolve_call_device(true, &preferred) {
+            let is_pref = found.1;
+            candidates.push(found);
+            if is_pref {
+                // Fallback when the picked mic exists but cannot be opened (busy, exclusive mode).
+                if let Some(def) = crate::audio::resolve_call_device(true, "") {
+                    candidates.push(def);
+                }
+            }
+        }
+        for (dev, is_pref) in candidates {
+            let name = dev.name().map(|n| n.trim().to_string()).unwrap_or_default();
+            match open_call_input(&dev, self.in_raw.clone(), self.in_err.clone()) {
+                Ok((stream, rate, desc)) => {
+                    crate::voip_log::line(
+                        "AUDIO",
+                        format!("input opened \"{name}\" {desc} preferred={is_pref} wanted=\"{preferred}\""),
+                    );
+                    set_active_mic_name(&name);
+                    if announce {
+                        self.notify(format!("🎙️ Đang dùng micro: {name}"));
+                    }
+                    if !preferred.is_empty() && !is_pref {
+                        self.notify(format!(
+                            "⚠️ Không mở được micro \"{preferred}\" — đang dùng micro mặc định"
+                        ));
+                    }
+                    self.input = Some(CallInput {
+                        _stream: stream,
+                        name,
+                        follows_default: !is_pref,
+                        resampler: crate::audio::SincResampler::new(rate, SAMPLE_RATE),
+                    });
+                    self.retry_input_at = None;
+                    return;
+                }
+                Err(e) => {
+                    crate::voip_log::line("AUDIO", format!("input open failed \"{name}\": {e}"));
+                }
+            }
+        }
+        set_active_mic_name("");
+        self.retry_input_at = Some(std::time::Instant::now() + DEVICE_RETRY_DELAY * 3);
+    }
+
+    /// (Re)open the playback stream on the system default output device.
+    fn open_output(&mut self) {
+        self.output = None;
+        self.out_err.store(false, Ordering::Relaxed);
+        let Some((dev, _)) = crate::audio::resolve_call_device(false, "") else {
+            crate::voip_log::line("AUDIO", "no output device");
+            self.retry_output_at = Some(std::time::Instant::now() + DEVICE_RETRY_DELAY * 3);
+            return;
+        };
+        let name = dev.name().map(|n| n.trim().to_string()).unwrap_or_default();
+        // Fresh queue sized for the new device rate; the callback of the old stream is gone.
+        let probe_rate = dev
+            .default_output_config()
+            .map(|c| c.sample_rate().0)
+            .unwrap_or(48_000);
+        self.out_queue = Arc::new(Mutex::new(crate::audio::PlayoutQueue::new(probe_rate)));
+        match open_call_output(&dev, self.out_queue.clone(), self.out_err.clone()) {
+            Ok((stream, rate, desc)) => {
+                crate::voip_log::line("AUDIO", format!("output opened \"{name}\" {desc}"));
+                self.output = Some(CallOutput {
+                    _stream: stream,
+                    name,
+                    resampler: crate::audio::SincResampler::new(SAMPLE_RATE, rate),
+                });
+                self.retry_output_at = None;
+            }
+            Err(e) => {
+                crate::voip_log::line("AUDIO", format!("output open failed \"{name}\": {e}"));
+                self.retry_output_at = Some(std::time::Instant::now() + DEVICE_RETRY_DELAY * 3);
+            }
+        }
+    }
+
+    /// Reopen streams when the mic selection changed, a stream died, or the default device changed.
+    /// Never blocks on the default-device query (it runs on the audio device owner thread).
+    fn poll_devices(&mut self) {
+        let now = std::time::Instant::now();
+        let gen = MIC_DEVICE_GEN.load(Ordering::SeqCst);
+        if gen != self.mic_gen {
+            self.mic_gen = gen;
+            self.open_input(true);
+        } else if self.in_err.swap(false, Ordering::Relaxed) {
+            crate::voip_log::line("AUDIO", "input stream failed; reopening");
+            self.input = None;
+            self.retry_input_at = Some(now + DEVICE_RETRY_DELAY);
+        }
+        if self.out_err.swap(false, Ordering::Relaxed) {
+            crate::voip_log::line("AUDIO", "output stream failed; reopening");
+            self.output = None;
+            self.retry_output_at = Some(now + DEVICE_RETRY_DELAY);
+        }
+        if self.input.is_none() && self.retry_input_at.map(|t| now >= t).unwrap_or(false) {
+            self.open_input(true);
+        }
+        if self.output.is_none() && self.retry_output_at.map(|t| now >= t).unwrap_or(false) {
+            self.open_output();
+        }
+
+        if let Some(rx) = &self.default_query {
+            match rx.try_recv() {
+                Ok((def_in, def_out)) => {
+                    self.default_query = None;
+                    let in_changed = match (&self.input, def_in.as_deref()) {
+                        (Some(i), Some(d)) => i.follows_default && i.name != d,
+                        _ => false,
+                    };
+                    let out_changed = match (&self.output, def_out.as_deref()) {
+                        (Some(o), Some(d)) => o.name != d,
+                        _ => false,
+                    };
+                    if in_changed {
+                        crate::voip_log::line(
+                            "AUDIO",
+                            format!("default input changed to {def_in:?}; reopening"),
+                        );
+                        self.open_input(true);
+                    }
+                    if out_changed {
+                        crate::voip_log::line(
+                            "AUDIO",
+                            format!("default output changed to {def_out:?}; reopening"),
+                        );
+                        self.open_output();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.default_query = None,
+            }
+        } else if now.duration_since(self.last_default_poll) >= DEFAULT_DEVICE_POLL {
+            self.last_default_poll = now;
+            self.default_query = crate::audio::spawn_on_audio_device_thread(|| {
+                (
+                    crate::audio::default_device_name_here(true),
+                    crate::audio::default_device_name_here(false),
+                )
+            });
+        }
+    }
+
+    /// Move captured audio into the 16 kHz backlog (resampled, DC removed).
+    fn pump_capture(&mut self) {
+        self.scratch_raw.clear();
+        if let Ok(mut q) = self.in_raw.lock() {
+            self.scratch_raw.extend(q.drain(..));
+        }
+        if self.scratch_raw.is_empty() {
+            return;
+        }
+        let Some(inp) = self.input.as_mut() else {
+            return;
+        };
+        self.scratch_rs.clear();
+        inp.resampler.process(&self.scratch_raw, &mut self.scratch_rs);
+        self.dc.process(&mut self.scratch_rs);
+        self.mic_16k.extend(self.scratch_rs.iter().copied());
+        if self.mic_16k.len() > MIC_BACKLOG_MAX {
+            let drop_n = self.mic_16k.len() - MIC_BACKLOG_MAX;
+            self.mic_16k.drain(..drop_n);
+        }
+    }
+
+    /// Next 20 ms microphone frame (16 kHz mono), if one is complete.
+    fn take_frame(&mut self) -> Option<Vec<f32>> {
+        if self.mic_16k.len() < FRAME_SAMPLES {
+            return None;
+        }
+        Some(self.mic_16k.drain(..FRAME_SAMPLES).collect())
+    }
+
+    /// Queue decoded 16 kHz mono PCM for playback.
+    fn play(&mut self, pcm_16k: &[f32]) {
+        let Some(out) = self.output.as_mut() else {
+            return;
+        };
+        self.scratch_rs.clear();
+        out.resampler.process(pcm_16k, &mut self.scratch_rs);
+        if let Ok(mut q) = self.out_queue.lock() {
+            q.push(&self.scratch_rs);
+        }
+    }
+
+    /// `(underruns, trims, queued_ms)` of the playout queue, for the `TXST` log line.
+    fn playout_stats(&self) -> (u64, u64, u64) {
+        let rate = self
+            .output
+            .as_ref()
+            .map(|o| o.resampler.out_rate())
+            .unwrap_or(SAMPLE_RATE)
+            .max(1) as u64;
+        self.out_queue
+            .lock()
+            .map(|q| (q.underruns, q.trims, q.len() as u64 * 1000 / rate))
+            .unwrap_or((0, 0, 0))
+    }
+}
+
+impl Drop for CallAudioIo {
+    fn drop(&mut self) {
+        set_active_mic_name("");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Opus receive with loss concealment (#160)
+// ---------------------------------------------------------------------------------------------
+
+/// Largest Opus frame (120 ms) at 16 kHz. The peer advertises `maxFT: 60`; the old 320-sample (20 ms)
+/// output buffer made `opus_decode` fail with BUFFER_TOO_SMALL for every 40/60 ms packet, which was
+/// then silently dropped.
+const OPUS_MAX_FRAME_16K: usize = 1920;
+/// Larger sequence jumps are treated as a stream restart instead of being concealed.
+const OPUS_MAX_CONCEAL_FRAMES: u16 = 5;
+
+/// What to do with an incoming audio packet given the next expected sequence number.
+#[derive(Debug, PartialEq, Eq)]
+enum AudioSeqAction {
+    /// In order (or first packet / resync): decode normally.
+    Decode,
+    /// `n` packets are missing right before this one: conceal them, then decode.
+    ConcealThenDecode(u16),
+    /// Duplicate or arrived after its slot was already played: drop.
+    Drop,
+}
+
+fn audio_seq_action(next_expected: Option<u16>, seq: u16) -> AudioSeqAction {
+    let Some(next) = next_expected else {
+        return AudioSeqAction::Decode;
+    };
+    let diff = seq.wrapping_sub(next) as i16;
+    if diff == 0 {
+        AudioSeqAction::Decode
+    } else if diff < 0 {
+        if diff < -(i16::MAX / 2) {
+            AudioSeqAction::Decode
+        } else {
+            AudioSeqAction::Drop
+        }
+    } else if (diff as u16) <= OPUS_MAX_CONCEAL_FRAMES {
+        AudioSeqAction::ConcealThenDecode(diff as u16)
+    } else {
+        AudioSeqAction::Decode
+    }
+}
+
+/// Opus decoder for the peer's audio with packet-loss concealment and in-band FEC recovery.
+struct OpusRx {
+    dec: Decoder,
+    ssrc: u32,
+    next_seq: Option<u16>,
+    /// Duration (samples) of the last decoded packet, used as the size of concealed frames.
+    last_frame: usize,
+    pcm: Vec<f32>,
+    concealed: u64,
+    fec_recovered: u64,
+    decode_errors: u64,
+}
+
+impl OpusRx {
+    fn new() -> Option<Self> {
+        let dec = Decoder::new(SAMPLE_RATE, OpusChannels::Mono).ok()?;
+        Some(Self {
+            dec,
+            ssrc: 0,
+            next_seq: None,
+            last_frame: FRAME_SAMPLES,
+            pcm: vec![0f32; OPUS_MAX_FRAME_16K],
+            concealed: 0,
+            fec_recovered: 0,
+            decode_errors: 0,
+        })
+    }
+
+    /// Decode one packet (`header` = `(ssrc, seq)` when the RTP header parsed) and hand every resulting
+    /// PCM block (16 kHz mono, in play order) to `sink`.
+    fn on_packet(&mut self, header: Option<(u32, u16)>, payload: &[u8], mut sink: impl FnMut(&[f32])) {
+        if let Some((ssrc, seq)) = header {
+            if ssrc != self.ssrc {
+                self.ssrc = ssrc;
+                self.next_seq = None;
+            }
+            match audio_seq_action(self.next_seq, seq) {
+                AudioSeqAction::Drop => return,
+                AudioSeqAction::Decode => {}
+                AudioSeqAction::ConcealThenDecode(missing) => {
+                    let frame = self.last_frame.clamp(FRAME_SAMPLES / 4, OPUS_MAX_FRAME_16K);
+                    for _ in 1..missing {
+                        if let Ok(n) = self.dec.decode_float(&[], &mut self.pcm[..frame], false) {
+                            self.concealed += 1;
+                            sink(&self.pcm[..n.min(frame)]);
+                        }
+                    }
+                    // The packet right before this one may be inside this packet's in-band FEC.
+                    match self.dec.decode_float(payload, &mut self.pcm[..frame], true) {
+                        Ok(n) => {
+                            self.fec_recovered += 1;
+                            sink(&self.pcm[..n.min(frame)]);
+                        }
+                        Err(_) => {
+                            if let Ok(n) = self.dec.decode_float(&[], &mut self.pcm[..frame], false) {
+                                self.concealed += 1;
+                                sink(&self.pcm[..n.min(frame)]);
+                            }
+                        }
+                    }
+                }
+            }
+            self.next_seq = Some(seq.wrapping_add(1));
+        }
+        match self.dec.decode_float(payload, &mut self.pcm[..], false) {
+            Ok(n) if n > 0 => {
+                let n = n.min(self.pcm.len());
+                self.last_frame = n;
+                sink(&self.pcm[..n]);
+            }
+            Ok(_) => {}
+            Err(_) => self.decode_errors += 1,
+        }
+    }
+}
+
+/// Opus encoder for our microphone. Settings chosen for speech within what the call negotiates
+/// (`opus/16000/1`, 20 ms, PT 112 - none of these change): explicit 32 kb/s VBR instead of libopus'
+/// ~19 kb/s default for 16 kHz mono, maximum complexity, voice signal hint, and in-band FEC so the peer
+/// can rebuild a lost packet from the next one (#160). Opus packets are self-describing, so the peer's
+/// decoder needs no signalling for any of this.
+fn new_call_opus_encoder() -> Option<Encoder> {
+    let mut enc = Encoder::new(SAMPLE_RATE, OpusChannels::Mono, opus::Application::Voip).ok()?;
+    let _ = enc.set_bitrate(opus::Bitrate::Bits(32_000));
+    let _ = enc.set_vbr(true);
+    let _ = enc.set_complexity(10);
+    let _ = enc.set_signal(opus::Signal::Voice);
+    let _ = enc.set_max_bandwidth(opus::Bandwidth::Wideband);
+    let _ = enc.set_inband_fec(true);
+    let _ = enc.set_packet_loss_perc(10);
+    Some(enc)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_media_loop(
     stop: Arc<AtomicBool>,
@@ -1925,12 +2864,17 @@ fn run_media_loop(
     } else {
         format!("call_remote_video_{slot_idx}")
     };
+    if slot_idx == 0 {
+        reset_call_frame_slots();
+    }
+    let primary_codec = Arc::new(std::sync::atomic::AtomicU8::new(VideoCodec::H264.as_u8()));
     if let (Some(tx), Some(ctx)) = (gui_tx.clone(), egui_ctx.clone()) {
         let stop_v = stop.clone();
         let synced_v = video_synced.clone();
+        let codec_v = primary_codec.clone();
         decoder_active = true;
         thread::spawn(move || {
-            run_h264_ffmpeg_decoder(stop_v, h264_rx, tx, ctx, synced_v, tex_key);
+            run_h264_ffmpeg_decoder(stop_v, h264_rx, tx, ctx, synced_v, tex_key, codec_v);
         });
     }
     let gui_tx_extra = gui_tx.clone();
@@ -1945,153 +2889,23 @@ fn run_media_loop(
             egui_ctx,
         );
     }
-    let mut fu_a_buf: Vec<u8> = Vec::with_capacity(65536);
-    let host = cpal::default_host();
-    let preferred_mic = selected_mic_device();
-    let input_dev = host
-        .input_devices()
-        .ok()
-        .and_then(|mut ds| {
-            if preferred_mic.is_empty() {
-                None
-            } else {
-                ds.find(|d| d.name().map(|n| n.trim() == preferred_mic).unwrap_or(false))
-            }
-        })
-        .or_else(|| host.default_input_device());
-    let input_dev = match input_dev {
-        Some(d) => d,
-        None => {
-            eprintln!("media: no input device");
-            return;
-        }
-    };
-    let output_dev = match host.default_output_device() {
-        Some(d) => d,
-        None => {
-            eprintln!("media: no output device");
-            return;
-        }
-    };
-
-    let in_cfg = match input_dev.default_input_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("media: input config err {e}");
-            return;
-        }
-    };
-    let out_cfg = match output_dev.default_output_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("media: output config err {e}");
-            return;
-        }
-    };
-    let in_rate = in_cfg.sample_rate().0.max(8000);
-    let in_channels = (in_cfg.channels() as usize).max(1);
-    let out_rate = out_cfg.sample_rate().0.max(8000);
-    let out_channels = (out_cfg.channels() as usize).max(1);
-
-    let input_buf: Arc<Mutex<Vec<f32>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(FRAME_SAMPLES * 8)));
-    let output_buf: Arc<Mutex<Vec<f32>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(FRAME_SAMPLES * 8)));
-    let ib = input_buf.clone();
-
-    // Input stream: downmix stereo -> mono and downsample `in_rate` -> 16000 Hz
-    let input_stream = match input_dev.build_input_stream(
-        &in_cfg.into(),
-        move |data: &[f32], _| {
-            if let Ok(mut b) = ib.lock() {
-                let total_frames = data.len() / in_channels;
-                let step = (in_rate as f32 / SAMPLE_RATE as f32).max(1.0);
-                let out_frames = (total_frames as f32 / step) as usize;
-                for i in 0..out_frames {
-                    let src_idx = ((i as f32 * step) as usize).min(total_frames.saturating_sub(1));
-                    let mut sum = 0.0_f32;
-                    for ch in 0..in_channels {
-                        sum += data[src_idx * in_channels + ch];
-                    }
-                    b.push(sum / in_channels as f32);
-                }
-                if b.len() > FRAME_SAMPLES * 25 {
-                    let drop_n = b.len() - FRAME_SAMPLES * 25;
-                    b.drain(0..drop_n);
-                }
-            }
-        },
-        |e| eprintln!("input stream err {e}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("media: build input err {e}");
-            return;
-        }
-    };
-    if let Err(e) = input_stream.play() {
-        eprintln!("media: play input err {e}");
+    let mut primary_asm = VideoAssembler::default();
+    // Audio failures (no mic, unsupported format, device busy) no longer end the media loop: video and
+    // RTCP keep running and the streams are retried / reopened by `CallAudioIo::poll_devices`.
+    crate::audio::ensure_audio_device_owner();
+    // Only the primary leg reports device switches in the status bar (group calls run one loop per leg).
+    let mut audio_io = CallAudioIo::new(if slot_idx == 0 { gui_tx_extra.clone() } else { None });
+    audio_io.open_input(false);
+    audio_io.open_output();
+    let mut encoder = new_call_opus_encoder();
+    if encoder.is_none() {
+        crate::voip_log::line("AUDIO", "opus encoder init failed; sending no audio");
     }
-
-    // Output stream: upsample 16000 Hz mono -> `out_rate` and duplicate across `out_channels`
-    let ob2 = output_buf.clone();
-    let output_stream = match output_dev.build_output_stream(
-        &out_cfg.into(),
-        move |data: &mut [f32], _| {
-            if let Ok(mut b) = ob2.lock() {
-                let out_frames = data.len() / out_channels;
-                let step = SAMPLE_RATE as f32 / out_rate as f32;
-                let mut consumed = 0usize;
-                for i in 0..out_frames {
-                    let src_idx = (i as f32 * step) as usize;
-                    let sample = if src_idx < b.len() {
-                        consumed = consumed.max(src_idx + 1);
-                        b[src_idx]
-                    } else {
-                        0.0
-                    };
-                    for ch in 0..out_channels {
-                        data[i * out_channels + ch] = sample;
-                    }
-                }
-                if consumed > 0 {
-                    let drain_n = consumed.min(b.len());
-                    b.drain(0..drain_n);
-                }
-            } else {
-                for s in data.iter_mut() {
-                    *s = 0.0;
-                }
-            }
-        },
-        |e| eprintln!("output stream err {e}"),
-        None,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("media: build output err {e}");
-            return;
-        }
-    };
-    if let Err(e) = output_stream.play() {
-        eprintln!("media: play output err {e}");
+    let mut opus_rx = OpusRx::new();
+    if opus_rx.is_none() {
+        crate::voip_log::line("AUDIO", "opus decoder init failed; remote audio muted");
     }
-
-    let mut encoder = match Encoder::new(SAMPLE_RATE, OpusChannels::Mono, opus::Application::Voip) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("media: encoder err {e}");
-            return;
-        }
-    };
-    let mut decoder = match Decoder::new(SAMPLE_RATE, OpusChannels::Mono) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("media: decoder err {e}");
-            return;
-        }
-    };
+    let mut enc_out = vec![0u8; 4000];
 
     let mut seq: u16 = 0;
     let mut ts: u32 = 0;
@@ -2150,13 +2964,7 @@ fn run_media_loop(
     let mut last_shared_cam_seq: u64 = 0;
     let mut primary_video_ssrc: u32 = 0;
     let mut last_primary_vid_rx: Option<std::time::Instant> = None;
-    let mut extra_vid_streams: Vec<(
-        u32,
-        String,
-        Vec<u8>,
-        std::sync::mpsc::SyncSender<Vec<u8>>,
-        Option<std::time::Instant>,
-    )> = Vec::new();
+    let mut extra_vid_streams: Vec<ExtraVideoStream> = Vec::new();
     let mut room_partners: Vec<u32> = Vec::new();
     let mut tx_layer_byte: u8 = 0x00;
     if partner_uid_u32 != 0 && partner_uid_u32 != from_uid_u32 {
@@ -2164,15 +2972,18 @@ fn run_media_loop(
     }
 
     while !stop.load(Ordering::Relaxed) {
-        let mut frame: Vec<f32> = {
-            let mut b = input_buf.lock().unwrap();
-            if b.len() >= FRAME_SAMPLES {
-                b.drain(0..FRAME_SAMPLES).collect()
-            } else {
-                Vec::new()
-            }
+        audio_io.poll_devices();
+        audio_io.pump_capture();
+        let mut frame: Vec<f32> = audio_io.take_frame().unwrap_or_default();
+        // Keep the RTP clock running with silence only when the mic is missing or stalled. With a live mic
+        // the old 20 ms threshold fired on ordinary callback jitter and spliced zero frames (clicks) into
+        // the voice stream.
+        let silence_after = if audio_io.input.is_some() {
+            Duration::from_millis(60)
+        } else {
+            Duration::from_millis(20)
         };
-        if frame.is_empty() && last_rtp_tx.elapsed() >= Duration::from_millis(20) {
+        if frame.is_empty() && last_rtp_tx.elapsed() >= silence_after {
             frame = vec![0.0_f32; FRAME_SAMPLES];
         }
         if frame.len() == FRAME_SAMPLES {
@@ -2189,8 +3000,12 @@ fn run_media_loop(
             }
             MIC_LEVEL_PERMILLE.store((peak * 1000.0).clamp(0.0, 1000.0) as u32, Ordering::Relaxed);
             mix_peer_bridge_audio(slot_idx, &mut frame);
-            let mut out = vec![0u8; 4000];
-            match encoder.encode_float(&frame, &mut out) {
+            let enc_res = match encoder.as_mut() {
+                Some(enc) => enc.encode_float(&frame, &mut enc_out).map_err(|e| e.to_string()),
+                None => Err(String::new()),
+            };
+            let out = &enc_out;
+            match enc_res {
                 Ok(n) => {
                     let is_group_sfu = rtp_addr.ends_with(":3000") || rtcp_addr.ends_with(":3500");
                     let mut rtp_pkt = if is_group_sfu {
@@ -2230,7 +3045,11 @@ fn run_media_loop(
                     seq = seq.wrapping_add(1);
                     ts = ts.wrapping_add(FRAME_SAMPLES as u32);
                 }
-                Err(e) => eprintln!("media: encode err {e}"),
+                Err(e) => {
+                    if !e.is_empty() {
+                        crate::voip_log::line("AUDIO", format!("opus encode error: {e}"));
+                    }
+                }
             }
         }
 
@@ -2579,7 +3398,7 @@ fn run_media_loop(
                 let pt = inner_rtp.get(1).map(|b| b & 0x7F).unwrap_or(0);
                 wl.rtp("<", raw_pkt[0], n, &peer_s, inner_rtp);
                 let parsed_h = crate::voip_log::parse_rtp(inner_rtp);
-                if matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122) || raw_pkt[0] == 0x0E {
+                if is_video_pt(pt) || raw_pkt[0] == 0x0E {
                     if let Some(ref h) = parsed_h {
                         let key = (h.ssrc, h.seq);
                         if recent_vid_seqs.contains(&key) {
@@ -2595,7 +3414,7 @@ fn run_media_loop(
                     if pt == 112 {
                         rx_audio.update(h.seq);
                         peer_ssrc = h.ssrc;
-                    } else if matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122) {
+                    } else if is_video_pt(pt) {
                         if rx_video.update(h.seq) {
                             pli_gap = true; // hole in the peer's video: ask for a keyframe
                         }
@@ -2622,18 +3441,17 @@ fn run_media_loop(
                     } else {
                         extract_rtp_opus_payload(inner_rtp).map(|s| s.to_vec())
                     };
-                    if let Some(payload) = dec_payload.as_deref() {
-                        let mut pcm = vec![0f32; FRAME_SAMPLES];
-                        if decoder.decode_float(payload, &mut pcm, false).is_ok() {
-                            let r_peak = pcm.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-                            REMOTE_AUDIO_ACTIVE.store(r_peak > 0.025, Ordering::Relaxed);
-                            push_peer_bridge_audio(slot_idx, &pcm);
-                            if let Ok(mut b) = output_buf.lock() {
-                                b.extend_from_slice(&pcm);
-                            }
-                        }
+                    if let (Some(payload), Some(rx)) = (dec_payload.as_deref(), opus_rx.as_mut()) {
+                        let hdr = parsed_h.as_ref().map(|h| (h.ssrc, h.seq));
+                        let mut r_peak = 0.0_f32;
+                        rx.on_packet(hdr, payload, |pcm| {
+                            r_peak = pcm.iter().fold(r_peak, |m, v| m.max(v.abs()));
+                            push_peer_bridge_audio(slot_idx, pcm);
+                            audio_io.play(pcm);
+                        });
+                        REMOTE_AUDIO_ACTIVE.store(r_peak > 0.025, Ordering::Relaxed);
                     }
-                } else if matches!(pt, 96 | 97 | VIDEO_PT_FRAG | 121 | 122) || raw_pkt[0] == 0x0E {
+                } else if is_video_pt(pt) || raw_pkt[0] == 0x0E {
                     let pkt_ssrc = parsed_h.as_ref().map(|h| h.ssrc).unwrap_or(0);
                     let dec_vid_payload: Option<Vec<u8>> = if is_group_sfu {
                         if let Some(ref srtp) = srtp_ctx {
@@ -2649,13 +3467,18 @@ fn run_media_loop(
                             primary_video_ssrc = pkt_ssrc;
                         }
                         last_primary_vid_rx = Some(std::time::Instant::now());
+                        let codec_now = video_codec_for_pt(pt).as_u8();
+                        if primary_codec.swap(codec_now, Ordering::Relaxed) != codec_now {
+                            primary_asm = VideoAssembler::default();
+                        }
                         if let Some(payload) = dec_vid_payload.as_deref() {
-                            depacketize_h264(payload, &mut fu_a_buf, &h264_tx);
+                            let seq = parsed_h.as_ref().map(|h| h.seq);
+                            if depacketize_h264(payload, seq, &mut primary_asm, &h264_tx) {
+                                pli_gap = true;
+                            }
                         }
                     } else if slot_idx == 0 {
-                        let stream_pos = extra_vid_streams
-                            .iter()
-                            .position(|(ssrc, _, _, _, _)| *ssrc == pkt_ssrc);
+                        let stream_pos = extra_vid_streams.iter().position(|v| v.ssrc == pkt_ssrc);
                         let idx = if let Some(pos) = stream_pos {
                             Some(pos)
                         } else if extra_vid_streams.len() < 5 {
@@ -2668,18 +3491,23 @@ fn run_media_loop(
                                 let (tx_n, rx_n) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
                                 let stop_vn = stop.clone();
                                 let synced_vn = Arc::new(AtomicBool::new(false));
+                                let codec_n = Arc::new(std::sync::atomic::AtomicU8::new(
+                                    video_codec_for_pt(pt).as_u8(),
+                                ));
+                                let codec_vn = codec_n.clone();
                                 thread::spawn(move || {
                                     run_h264_ffmpeg_decoder(
-                                        stop_vn, rx_n, tx, ctx, synced_vn, tex_key_cl,
+                                        stop_vn, rx_n, tx, ctx, synced_vn, tex_key_cl, codec_vn,
                                     );
                                 });
-                                extra_vid_streams.push((
-                                    pkt_ssrc,
+                                extra_vid_streams.push(ExtraVideoStream {
+                                    ssrc: pkt_ssrc,
                                     tex_key,
-                                    Vec::with_capacity(65536),
-                                    tx_n,
-                                    None,
-                                ));
+                                    asm: VideoAssembler::default(),
+                                    tx: tx_n,
+                                    codec: codec_n,
+                                    last_rx: None,
+                                });
                                 Some(extra_vid_streams.len() - 1)
                             } else {
                                 None
@@ -2687,12 +3515,14 @@ fn run_media_loop(
                         } else {
                             None
                         };
-                        if let Some(i) = idx {
+                        if let Some(stream) = idx.and_then(|i| extra_vid_streams.get_mut(i)) {
                             if let Some(payload) = dec_vid_payload.as_deref() {
-                                let (_, _, ref mut fbuf, ref tx_n, ref mut last_rx) =
-                                    extra_vid_streams[i];
-                                *last_rx = Some(std::time::Instant::now());
-                                depacketize_h264(payload, fbuf, tx_n);
+                                stream.last_rx = Some(std::time::Instant::now());
+                                stream
+                                    .codec
+                                    .store(video_codec_for_pt(pt).as_u8(), Ordering::Relaxed);
+                                let seq = parsed_h.as_ref().map(|h| h.seq);
+                                depacketize_h264(payload, seq, &mut stream.asm, &stream.tx);
                             }
                         }
                     }
@@ -2711,18 +3541,20 @@ fn run_media_loop(
                 emit_sticker_image_failed(&gui_tx_extra, pri_key);
             }
         }
-        for (_, tex_key, _, _, last_rx) in &mut extra_vid_streams {
-            if let Some(t) = *last_rx {
+        for stream in &mut extra_vid_streams {
+            if let Some(t) = stream.last_rx {
                 if t.elapsed() >= Duration::from_millis(1800) {
-                    *last_rx = None;
-                    emit_sticker_image_failed(&gui_tx_extra, tex_key.clone());
+                    stream.last_rx = None;
+                    emit_sticker_image_failed(&gui_tx_extra, stream.tex_key.clone());
                 }
             }
         }
         wl.tick();
         // Live log (call at 18:28 UTC): the peer sent only P frames, no SPS/IDR ever arrived, ffmpeg printed
         // "non-existing PPS 0 referenced" for all of them and decoded 0 frames; we never sent a PLI back.
-        if (is_video || cam_enabled.load(Ordering::Relaxed))
+        // Also when our side is audio-only or our camera is off: the peer may turn its camera on at any
+        // time and its video is undecodable until a keyframe arrives (#170 part 2).
+        if (is_video || cam_enabled.load(Ordering::Relaxed) || rx_video.started)
             && decoder_active
             && (rx_video.started || rx_audio.started)
             && peer_ssrc != 0
@@ -2778,10 +3610,15 @@ fn run_media_loop(
         }
         if last_txst.elapsed() >= Duration::from_secs(5) {
             last_txst = std::time::Instant::now();
+            let (underruns, trims, queued_ms) = audio_io.playout_stats();
+            let (concealed, fec, dec_err) = opus_rx
+                .as_ref()
+                .map(|r| (r.concealed, r.fec_recovered, r.decode_errors))
+                .unwrap_or((0, 0, 0));
             crate::voip_log::line(
                 "TXST",
                 format!(
-                    "sent_ok={} would_block={} short={} err={} last_err={} max_loop_gap_ms={} pli_sent={} video_synced={}",
+                    "sent_ok={} would_block={} short={} err={} last_err={} max_loop_gap_ms={} pli_sent={} video_synced={} vid_au_dropped={} playout_underruns={underruns} playout_trims={trims} playout_ms={queued_ms} opus_plc={concealed} opus_fec={fec} opus_dec_err={dec_err} mic={}",
                     txs.ok,
                     txs.would_block,
                     txs.short,
@@ -2789,7 +3626,9 @@ fn run_media_loop(
                     txs.last_err.as_deref().unwrap_or("-"),
                     max_loop_gap.as_millis(),
                     pli_sent,
-                    video_synced.load(Ordering::Relaxed)
+                    video_synced.load(Ordering::Relaxed),
+                    primary_asm.dropped_aus,
+                    audio_io.input.as_ref().map(|i| i.name.as_str()).unwrap_or("-")
                 ),
             );
             max_loop_gap = Duration::ZERO;
@@ -2797,9 +3636,17 @@ fn run_media_loop(
         thread::sleep(Duration::from_millis(5));
     }
     crate::voip_log::line("CALL", "media stop");
+    drop(audio_io);
+}
 
-    drop(input_stream);
-    drop(output_stream);
+/// Additional remote video stream (group calls, or a second SSRC in a 1:1 call).
+struct ExtraVideoStream {
+    ssrc: u32,
+    tex_key: String,
+    asm: VideoAssembler,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    codec: Arc<std::sync::atomic::AtomicU8>,
+    last_rx: Option<std::time::Instant>,
 }
 
 /// Reassemble RFC 6184 H.264 RTP payloads (Single NAL 1..23, STAP-A 24, FU-A 28) into Annex-B (`00 00 00 01`) byte stream.
@@ -2928,6 +3775,15 @@ fn trim_black_borders(rgba: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>
     (cw, ch, out)
 }
 
+/// Access units dropped while waiting for a keyframe after which decoding is attempted anyway (the stream
+/// may use intra refresh / non-IDR I frames that never carry NAL type 5), provided parameter sets are known.
+const VDEC_FORCE_SYNC_AFTER: u64 = 90;
+
+/// Decode one incoming video stream through a headless `ffmpeg` child (`-f h264|hevc` on stdin,
+/// 640x480 RGBA on stdout) and publish frames as texture `tex_key`.
+///
+/// `codec` is set by the media loop from the payload type; a change restarts ffmpeg with the matching
+/// demuxer. `synced` is cleared while no decodable keyframe has been fed (the media loop sends PLI then).
 fn run_h264_ffmpeg_decoder(
     stop: Arc<AtomicBool>,
     h264_rx: std::sync::mpsc::Receiver<Vec<u8>>,
@@ -2935,6 +3791,7 @@ fn run_h264_ffmpeg_decoder(
     egui_ctx: eframe::egui::Context,
     synced: Arc<AtomicBool>,
     tex_key: String,
+    codec: Arc<std::sync::atomic::AtomicU8>,
 ) {
     use std::io::{Read, Write};
     use std::process::{Child, Stdio};
@@ -2944,7 +3801,7 @@ fn run_h264_ffmpeg_decoder(
     const VID_H: usize = 480;
     const FRAME_BYTES: usize = VID_W * VID_H * 4;
 
-    fn spawn_ffmpeg_h264_child() -> Option<Child> {
+    fn spawn_ffmpeg_video_child(codec: VideoCodec) -> Option<Child> {
         let mut cmd = ffmpeg_command();
         cmd.args([
             "-hide_banner",
@@ -2957,7 +3814,7 @@ fn run_h264_ffmpeg_decoder(
             "-analyzeduration",
             "0",
             "-f",
-            "h264",
+            codec.ffmpeg_format(),
             "-i",
             "pipe:0",
             "-vf",
@@ -2984,38 +3841,38 @@ fn run_h264_ffmpeg_decoder(
     }
 
     let decoded_counter = Arc::new(AtomicU64::new(0));
+    let mut params = ParamSets::default();
+    let mut spawn_failures = 0u32;
+    // Access unit that triggered a restart (codec switch); fed first to the new child.
+    let mut carry: Option<Vec<u8>> = None;
     while !stop.load(Ordering::Relaxed) {
         synced.store(false, Ordering::Relaxed);
-        let Some(mut child) = spawn_ffmpeg_h264_child() else {
-            return;
+        let cur_codec = VideoCodec::from_u8(codec.load(Ordering::Relaxed));
+        let Some(mut child) = spawn_ffmpeg_video_child(cur_codec) else {
+            // ffmpeg missing or transient spawn failure: retry a few times instead of giving up on
+            // remote video for the rest of the call.
+            spawn_failures += 1;
+            if spawn_failures > 5 {
+                return;
+            }
+            thread::sleep(Duration::from_secs(2));
+            continue;
         };
-        crate::voip_log::line("VDEC", "ffmpeg decoder started");
+        crate::voip_log::line(
+            "VDEC",
+            format!("ffmpeg decoder started codec={cur_codec:?} key={tex_key}"),
+        );
         let Some(mut stdin) = child.stdin.take() else {
             let _ = child.kill();
+            let _ = child.wait();
             return;
         };
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill();
+            let _ = child.wait();
             return;
         };
-        if let Some(mut stderr) = child.stderr.take() {
-            thread::spawn(move || {
-                let mut buf = [0u8; 512];
-                let mut lines = 0u32;
-                while let Ok(n) = stderr.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    lines += 1;
-                    if lines <= 20 {
-                        crate::voip_log::line(
-                            "VDEC",
-                            format!("ffmpeg: {}", String::from_utf8_lossy(&buf[..n]).trim()),
-                        );
-                    }
-                }
-            });
-        }
+        spawn_ffmpeg_stderr_logger("VDEC", child.stderr.take());
 
         let stop_reader = stop.clone();
         let gui_tx_r = gui_tx.clone();
@@ -3031,6 +3888,9 @@ fn run_h264_ffmpeg_decoder(
                         crate::voip_log::line("VDEC", format!("decoded frame #{total_dec}"));
                     }
                     let (cw, ch, cropped) = trim_black_borders(&raw_frame, VID_W, VID_H);
+                    if cropped.len() < cw * ch * 4 {
+                        continue;
+                    }
                     let color_img =
                         eframe::egui::ColorImage::from_rgba_unmultiplied([cw, ch], &cropped);
                     emit_sticker_image_ready(
@@ -3052,73 +3912,94 @@ fn run_h264_ffmpeg_decoder(
         let mut restart_decoder = false;
 
         while !stop.load(Ordering::Relaxed) {
-            match h264_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(nal) => {
-                    if !synced.load(Ordering::Relaxed) {
-                        if au_is_sync_point(&nal) {
-                            synced.store(true, Ordering::Relaxed);
-                            last_seen_dec = decoded_counter.load(Ordering::Relaxed);
-                            fed_without_decode = 0;
-                            crate::voip_log::line(
-                                "VDEC",
-                                format!(
-                                    "first SPS/IDR access unit after {dropped} undecodable ones ({} bytes)",
-                                    nal.len()
-                                ),
-                            );
-                        } else {
-                            dropped += 1;
-                            if dropped == 1 || dropped % 100 == 0 {
-                                crate::voip_log::line(
-                                    "VDEC",
-                                    format!(
-                                        "waiting for SPS/IDR, dropped {dropped} P access units"
-                                    ),
-                                );
-                            }
-                            continue;
-                        }
-                    }
-
-                    let cur_dec = decoded_counter.load(Ordering::Relaxed);
-                    if cur_dec > last_seen_dec {
-                        last_seen_dec = cur_dec;
-                        fed_without_decode = 0;
-                    } else {
-                        fed_without_decode += 1;
-                        if fed_without_decode >= 22 {
-                            crate::voip_log::line(
-                                "VDEC",
-                                format!("decoder stalled ({fed_without_decode} AUs with 0 output frames), requesting PLI & restarting ffmpeg"),
-                            );
-                            synced.store(false, Ordering::Relaxed);
-                            restart_decoder = true;
-                            break;
-                        }
-                    }
-
-                    let norm_nal = normalize_annexb_au_4byte(&nal);
-                    // Write the normalized access unit followed by an AUD delimiter so ffmpeg's
-                    // H.264 parser knows the access unit is complete and emits the frame immediately.
-                    if stdin.write_all(&norm_nal).is_err() || stdin.write_all(H264_AUD).is_err() {
-                        crate::voip_log::line(
-                            "VDEC",
-                            format!("ffmpeg stdin closed after {fed} access units"),
-                        );
-                        restart_decoder = true;
+            let nal = if let Some(au) = carry.take() {
+                au
+            } else {
+                match h264_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(nal) => nal,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        restart_decoder = false;
                         break;
                     }
-                    let _ = stdin.flush();
-                    fed += 1;
-                    if fed == 1 || fed % 100 == 0 {
-                        crate::voip_log::line("VDEC", format!("fed {fed} access units to ffmpeg"));
-                    }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    restart_decoder = false;
+            };
+            let want_codec = VideoCodec::from_u8(codec.load(Ordering::Relaxed));
+            if want_codec != cur_codec {
+                crate::voip_log::line(
+                    "VDEC",
+                    format!("codec changed {cur_codec:?} -> {want_codec:?}, restarting ffmpeg"),
+                );
+                params.clear();
+                carry = Some(nal);
+                restart_decoder = true;
+                break;
+            }
+            let prepared = prepare_video_au(cur_codec, &nal, &mut params);
+            if !synced.load(Ordering::Relaxed) {
+                let can_start = prepared.is_key && params.complete(cur_codec);
+                let forced = !can_start
+                    && dropped >= VDEC_FORCE_SYNC_AFTER
+                    && params.complete(cur_codec);
+                if can_start || forced {
+                    synced.store(true, Ordering::Relaxed);
+                    last_seen_dec = decoded_counter.load(Ordering::Relaxed);
+                    fed_without_decode = 0;
+                    crate::voip_log::line(
+                        "VDEC",
+                        format!(
+                            "first {} access unit after {dropped} undecodable ones ({} bytes)",
+                            if forced { "non-keyframe (forced)" } else { "keyframe" },
+                            prepared.data.len()
+                        ),
+                    );
+                    dropped = 0;
+                } else {
+                    dropped += 1;
+                    if dropped == 1 || dropped % 100 == 0 {
+                        crate::voip_log::line(
+                            "VDEC",
+                            format!(
+                                "waiting for keyframe + parameter sets, dropped {dropped} access units (params_known={})",
+                                params.complete(cur_codec)
+                            ),
+                        );
+                    }
+                    continue;
+                }
+            }
+
+            let cur_dec = decoded_counter.load(Ordering::Relaxed);
+            if cur_dec > last_seen_dec {
+                last_seen_dec = cur_dec;
+                fed_without_decode = 0;
+            } else {
+                fed_without_decode += 1;
+                if fed_without_decode >= 22 {
+                    crate::voip_log::line(
+                        "VDEC",
+                        format!("decoder stalled ({fed_without_decode} AUs with 0 output frames), requesting PLI & restarting ffmpeg"),
+                    );
+                    synced.store(false, Ordering::Relaxed);
+                    restart_decoder = true;
                     break;
                 }
+            }
+
+            // Write the access unit followed by an AUD so ffmpeg's parser knows the access unit is
+            // complete and emits the frame immediately.
+            if stdin.write_all(&prepared.data).is_err() || stdin.write_all(cur_codec.aud()).is_err() {
+                crate::voip_log::line(
+                    "VDEC",
+                    format!("ffmpeg stdin closed after {fed} access units"),
+                );
+                restart_decoder = true;
+                break;
+            }
+            let _ = stdin.flush();
+            fed += 1;
+            if fed == 1 || fed % 100 == 0 {
+                crate::voip_log::line("VDEC", format!("fed {fed} access units to ffmpeg"));
             }
         }
 
@@ -3146,6 +4027,7 @@ pub fn play_notification_chime() {
     let tx = CHIME_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
         thread::spawn(move || {
+            crate::audio::ensure_audio_device_owner();
             let host = cpal::default_host();
             while rx.recv().is_ok() {
                 let Some(out_dev) = host.default_output_device() else {
@@ -3200,4 +4082,220 @@ pub fn play_notification_chime() {
         tx
     });
     let _ = tx.try_send(());
+}
+
+#[cfg(test)]
+mod call_media_tests {
+    use super::*;
+
+    fn opus_packets(n: usize, frame: usize) -> Vec<Vec<u8>> {
+        let mut enc = new_call_opus_encoder().expect("encoder");
+        (0..n)
+            .map(|k| {
+                let pcm: Vec<f32> = (0..frame)
+                    .map(|i| {
+                        let t = (k * frame + i) as f32 / SAMPLE_RATE as f32;
+                        (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.3
+                    })
+                    .collect();
+                let mut out = vec![0u8; 4000];
+                let len = enc.encode_float(&pcm, &mut out).expect("encode");
+                out.truncate(len);
+                out
+            })
+            .collect()
+    }
+
+    #[test]
+    fn audio_seq_action_cases() {
+        assert_eq!(audio_seq_action(None, 7), AudioSeqAction::Decode);
+        assert_eq!(audio_seq_action(Some(7), 7), AudioSeqAction::Decode);
+        assert_eq!(audio_seq_action(Some(7), 6), AudioSeqAction::Drop);
+        assert_eq!(audio_seq_action(Some(7), 9), AudioSeqAction::ConcealThenDecode(2));
+        assert_eq!(audio_seq_action(Some(65535), 1), AudioSeqAction::ConcealThenDecode(2));
+        assert_eq!(audio_seq_action(Some(7), 500), AudioSeqAction::Decode);
+        assert_eq!(audio_seq_action(Some(40000), 7), AudioSeqAction::Decode);
+    }
+
+    #[test]
+    fn opus_rx_decodes_40ms_packets() {
+        // The old fixed 320-sample buffer rejected every packet longer than 20 ms.
+        let pkts = opus_packets(3, FRAME_SAMPLES * 2);
+        let mut rx = OpusRx::new().expect("decoder");
+        let mut total = 0usize;
+        for (i, p) in pkts.iter().enumerate() {
+            rx.on_packet(Some((1, i as u16)), p, |pcm| total += pcm.len());
+        }
+        assert_eq!(total, 3 * FRAME_SAMPLES * 2);
+        assert_eq!(rx.decode_errors, 0);
+    }
+
+    #[test]
+    fn opus_rx_conceals_lost_packets_and_drops_late_ones() {
+        let pkts = opus_packets(6, FRAME_SAMPLES);
+        let mut rx = OpusRx::new().expect("decoder");
+        let mut total = 0usize;
+        // seq 0, 1, then 4 (2 and 3 lost), then the late 3, then 5.
+        for seq in [0u16, 1, 4, 3, 5] {
+            rx.on_packet(Some((9, seq)), &pkts[seq as usize], |pcm| total += pcm.len());
+        }
+        // 0, 1 + (2 concealed, 3 via FEC/PLC) + 4 + 5; the late 3 is dropped.
+        assert_eq!(total, 6 * FRAME_SAMPLES);
+        assert_eq!(rx.concealed + rx.fec_recovered, 2);
+    }
+
+    #[test]
+    fn opus_rx_resyncs_on_new_ssrc() {
+        let pkts = opus_packets(2, FRAME_SAMPLES);
+        let mut rx = OpusRx::new().expect("decoder");
+        let mut total = 0usize;
+        rx.on_packet(Some((1, 100)), &pkts[0], |pcm| total += pcm.len());
+        rx.on_packet(Some((2, 5)), &pkts[1], |pcm| total += pcm.len());
+        assert_eq!(total, 2 * FRAME_SAMPLES);
+        assert_eq!(rx.concealed, 0);
+    }
+
+    #[test]
+    fn video_pt_routing() {
+        for pt in [96u8, 97, 98, 121, 122, 125, 126] {
+            assert!(is_video_pt(pt), "pt {pt}");
+        }
+        assert!(!is_video_pt(112));
+        assert_eq!(video_codec_for_pt(98), VideoCodec::H264);
+        assert_eq!(video_codec_for_pt(126), VideoCodec::H264);
+        assert_eq!(video_codec_for_pt(121), VideoCodec::H265);
+        assert_eq!(VideoCodec::from_u8(VideoCodec::H265.as_u8()), VideoCodec::H265);
+    }
+
+    #[test]
+    fn split_nals_handles_3_and_4_byte_start_codes() {
+        let au = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 5];
+        let nals = split_annexb_nals(&au);
+        assert_eq!(nals, vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]);
+    }
+
+    #[test]
+    fn idr_without_parameter_sets_gets_cached_ones() {
+        let mut cache = ParamSets::default();
+        // SPS + PPS arrive alone (hardware encoder style), then a bare IDR.
+        let first = prepare_video_au(
+            VideoCodec::H264,
+            &[0, 0, 0, 1, 0x67, 0xAA, 0, 0, 0, 1, 0x68, 0xBB],
+            &mut cache,
+        );
+        assert!(!first.is_key);
+        assert!(cache.complete(VideoCodec::H264));
+        let idr = prepare_video_au(
+            VideoCodec::H264,
+            &[0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x65, 0x11],
+            &mut cache,
+        );
+        assert!(idr.is_key);
+        assert_eq!(
+            idr.data,
+            vec![0, 0, 0, 1, 0x67, 0xAA, 0, 0, 0, 1, 0x68, 0xBB, 0, 0, 0, 1, 0x65, 0x11]
+        );
+        // A P frame passes through with a 4-byte start code.
+        let p = prepare_video_au(VideoCodec::H264, &[0, 0, 1, 0x41, 0x22], &mut cache);
+        assert!(!p.is_key);
+        assert_eq!(p.data, vec![0, 0, 0, 1, 0x41, 0x22]);
+    }
+
+    #[test]
+    fn keyframe_with_own_parameter_sets_is_not_duplicated() {
+        let mut cache = ParamSets::default();
+        let au = [0, 0, 0, 1, 0x67, 0xAA, 0, 0, 0, 1, 0x68, 0xBB, 0, 0, 0, 1, 0x65, 0x11];
+        let out = prepare_video_au(VideoCodec::H264, &au, &mut cache);
+        assert!(out.is_key);
+        assert_eq!(out.data, au.to_vec());
+    }
+
+    #[test]
+    fn hevc_nal_classification_and_param_cache() {
+        assert_eq!(classify_nal(VideoCodec::H265, &[0x40, 0x01]), NalKind::Vps);
+        assert_eq!(classify_nal(VideoCodec::H265, &[0x42, 0x01]), NalKind::Sps);
+        assert_eq!(classify_nal(VideoCodec::H265, &[0x44, 0x01]), NalKind::Pps);
+        assert_eq!(classify_nal(VideoCodec::H265, &[0x26, 0x01]), NalKind::Key);
+        assert_eq!(classify_nal(VideoCodec::H265, &[0x2A, 0x01]), NalKind::Key);
+        assert_eq!(classify_nal(VideoCodec::H265, &[0x02, 0x01]), NalKind::Other);
+        let mut cache = ParamSets::default();
+        let ps = [
+            0, 0, 0, 1, 0x40, 0x01, 0xA, 0, 0, 0, 1, 0x42, 0x01, 0xB, 0, 0, 0, 1, 0x44, 0x01, 0xC,
+        ];
+        prepare_video_au(VideoCodec::H265, &ps, &mut cache);
+        assert!(cache.complete(VideoCodec::H265));
+        let idr = prepare_video_au(VideoCodec::H265, &[0, 0, 0, 1, 0x26, 0x01, 0xD], &mut cache);
+        assert!(idr.is_key);
+        assert!(idr.data.starts_with(&[0, 0, 0, 1, 0x40, 0x01, 0xA]));
+        assert!(idr.data.ends_with(&[0, 0, 0, 1, 0x26, 0x01, 0xD]));
+    }
+
+    #[test]
+    fn zalo_fragments_with_hole_are_dropped() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        let mut asm = VideoAssembler::default();
+        let au: Vec<u8> = [0u8, 0, 0, 1, 0x65]
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(7).take(3000))
+            .collect();
+        let frags = packetize_zalo_au(&au, RTP_MAX_PAYLOAD);
+        assert!(frags.len() >= 3);
+        for (i, (_, p)) in frags.iter().enumerate() {
+            assert!(!depacketize_h264(p, Some(100 + i as u16), &mut asm, &tx));
+        }
+        assert_eq!(rx.try_recv().expect("au"), au);
+        // Missing middle fragment: the access unit is dropped and reported.
+        let mut lost = false;
+        for (i, (_, p)) in frags.iter().enumerate() {
+            if i == 1 {
+                continue;
+            }
+            lost |= depacketize_h264(p, Some(200 + i as u16), &mut asm, &tx);
+        }
+        assert!(lost);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(asm.dropped_aus, 1);
+    }
+
+    #[test]
+    fn call_frame_slots_are_bounded_and_acked() {
+        let key = "call_test_slots";
+        let t0 = std::time::Instant::now();
+        assert!(reserve_call_frame_slot(key, t0));
+        assert!(reserve_call_frame_slot(key, t0));
+        assert!(!reserve_call_frame_slot(key, t0));
+        ack_call_video_frame(key);
+        assert!(reserve_call_frame_slot(key, t0));
+        // A GUI that never acknowledges does not block video forever.
+        assert!(reserve_call_frame_slot(
+            key,
+            t0 + CALL_FRAMES_STALE_AFTER + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn mic_selection_bumps_generation_only_on_change() {
+        let before = MIC_DEVICE_GEN.load(Ordering::SeqCst);
+        set_selected_mic_device("  Test Mic A ");
+        let after_a = MIC_DEVICE_GEN.load(Ordering::SeqCst);
+        assert!(after_a > before);
+        assert_eq!(selected_mic_device(), "Test Mic A");
+        set_selected_mic_device("Test Mic A");
+        assert_eq!(MIC_DEVICE_GEN.load(Ordering::SeqCst), after_a);
+        set_selected_mic_device("");
+        assert!(MIC_DEVICE_GEN.load(Ordering::SeqCst) > after_a);
+    }
+
+    #[test]
+    fn mic_name_filter_drops_virtual_and_duplicates() {
+        let out = filter_mic_names(vec![
+            "Headset Mic".into(),
+            " Headset Mic ".into(),
+            "Monitor of Speakers".into(),
+            "".into(),
+            "USB Mic".into(),
+        ]);
+        assert_eq!(out, vec!["Headset Mic".to_string(), "USB Mic".to_string()]);
+    }
 }

@@ -799,7 +799,7 @@ impl ZaloGuiApp {
             {
                 close_popup = true;
             } else {
-                const POPUP_TITLE: &str = "ctdozlite — Tin nhắn mới";
+                const POPUP_TITLE: &str = "WiS Zalo — Tin nhắn mới";
                 ctx.request_repaint_after(Duration::from_millis(40));
                 let popup_w = 376.0_f32;
                 // Fits header + one-line name + two-line preview + quick reply; the preview is
@@ -870,7 +870,7 @@ impl ZaloGuiApp {
                                     ui.painter().circle_filled(dr.center(), 4.0, pal.primary);
                                 }
                                 ui.label(
-                                    RichText::new("ctdozlite · Tin nhắn mới")
+                                    RichText::new("WiS Zalo · Tin nhắn mới")
                                         .size(11.5)
                                         .color(pal.text_secondary)
                                         .strong(),
@@ -884,7 +884,7 @@ impl ZaloGuiApp {
                                             ui.label(
                                                 RichText::new(format!("{unread_cnt} chưa đọc"))
                                                     .size(10.5)
-                                                    .color(Color32::WHITE)
+                                                    .color(pal.primary_fg)
                                                     .strong(),
                                             );
                                         });
@@ -1340,7 +1340,7 @@ impl ZaloGuiApp {
                     let search_btn = egui::Button::new(
                         RichText::new("Tìm kiếm")
                             .size(12.8)
-                            .color(Color32::WHITE)
+                            .color(pal.primary_fg)
                             .strong(),
                     )
                     .fill(pal.primary)
@@ -1470,7 +1470,7 @@ impl ZaloGuiApp {
                                 let chat_btn = egui::Button::new(
                                     RichText::new("Nhắn tin ngay")
                                         .size(12.5)
-                                        .color(Color32::WHITE)
+                                        .color(pal.primary_fg)
                                         .strong(),
                                 )
                                 .fill(pal.primary)
@@ -2607,6 +2607,20 @@ impl ZaloGuiApp {
                                                         .color(pal.text_secondary)
                                                         .size(12.2),
                                                     );
+                                                    // In-memory lookup only; safe on the UI thread (#236).
+                                                    if self.is_logged_in
+                                                        && !crate::history_sync::has_mobile_temp_key()
+                                                    {
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "⚠️ {}",
+                                                                crate::history_sync::MISSING_TEMP_KEY_HINT
+                                                            ))
+                                                            .color(pal.text_secondary)
+                                                            .size(12.2),
+                                                        );
+                                                    }
                                                     ui.add_space(10.0);
                                                     if crate::history_sync::PHONE_SYNC_RUNNING
                                                         .load(std::sync::atomic::Ordering::Relaxed)
@@ -3680,6 +3694,7 @@ impl ZaloGuiApp {
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                                         let swatches = [
+                                                            ("WiS Gold", "#F5C518", Color32::from_rgb(245, 197, 24)),
                                                             ("Zalo Blue", "#0068FF", Color32::from_rgb(0, 104, 255)),
                                                             ("Atom Blue", "#528BFF", Color32::from_rgb(82, 139, 255)),
                                                             ("Emerald", "#059669", Color32::from_rgb(5, 150, 105)),
@@ -4658,7 +4673,7 @@ impl ZaloGuiApp {
                                                         ui.vertical(|ui| {
                                                             ui.horizontal(|ui| {
                                                                 ui.label(
-                                                                    RichText::new("ctdozlite")
+                                                                    RichText::new("WiS Zalo")
                                                                         .size(15.0)
                                                                         .color(pal.text_primary)
                                                                         .strong(),
@@ -6156,7 +6171,7 @@ impl ZaloGuiApp {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(
-                                            "⚠ Lưu ý: Hiện tại ứng dụng không sử dụng máy chủ trung gian, nên chức năng hẹn giờ gửi tin nhắn chỉ khả dụng khi đang chạy ctdozlite.",
+                                            "⚠ Lưu ý: Hiện tại ứng dụng không sử dụng máy chủ trung gian, nên chức năng hẹn giờ gửi tin nhắn chỉ khả dụng khi đang chạy WiS Zalo.",
                                         )
                                         .size(12.5)
                                         .color(warn_fg)
@@ -6290,7 +6305,7 @@ impl ZaloGuiApp {
                                     "🕒 Đặt lịch"
                                 })
                                 .size(12.5)
-                                .color(Color32::WHITE)
+                                .color(pal.primary_fg)
                                 .strong(),
                             )
                             .fill(pal.primary)
@@ -6857,7 +6872,12 @@ impl ZaloGuiApp {
         let mut retry_clicked = false;
 
         let has_err = call.error_reason.is_some();
-        let is_video_stage = (call.is_video || call.is_group) && !has_err;
+        // A voice call shows the video stage as soon as the peer's camera frames arrive (the peer can
+        // switch its camera on mid-call).
+        let is_video_stage = (call.is_video
+            || call.is_group
+            || self.sticker_textures.contains_key("call_remote_video"))
+            && !has_err;
         let default_w = if call.is_video || call.is_group {
             860.0
         } else {
@@ -7083,11 +7103,24 @@ impl ZaloGuiApp {
                             ctx.request_repaint_after(Duration::from_millis(120));
                         }
 
-                        let cur_mic_lbl = if self.settings.selected_mic_device.is_empty() {
-                            mics.first().map(String::as_str).unwrap_or("Mic mặc định")
+                        // Show the mic the call really captures from; the first list entry used to be
+                        // shown for "system default", which looked like the selection never changed (#170).
+                        let active_mic = crate::media::active_call_mic_name();
+                        let cur_mic_owned = if self.settings.selected_mic_device.is_empty() {
+                            if active_mic.is_empty() {
+                                "Mặc định hệ thống".to_string()
+                            } else {
+                                format!("Mặc định ({active_mic})")
+                            }
+                        } else if !call_dev_scanning
+                            && !mics.is_empty()
+                            && !mics.contains(&self.settings.selected_mic_device)
+                        {
+                            format!("⚠️ {} (không thấy)", self.settings.selected_mic_device)
                         } else {
-                            &self.settings.selected_mic_device
+                            self.settings.selected_mic_device.clone()
                         };
+                        let cur_mic_lbl = cur_mic_owned.as_str();
                         let mic_id = Id::new("call_vp_mic_popup");
                         let mic_resp = ui.interact(mic_rect, mic_id, Sense::click());
                         if mic_resp.clicked() {
@@ -7432,7 +7465,7 @@ impl ZaloGuiApp {
                                     let retry_btn = egui::Button::new(
                                         RichText::new(format!("{} Gọi lại", lucide::PHONE_CALL))
                                             .size(12.8)
-                                            .color(Color32::WHITE)
+                                            .color(pal.primary_fg)
                                             .strong(),
                                     )
                                     .fill(pal.primary)
@@ -7956,7 +7989,7 @@ impl ZaloGuiApp {
                                             egui::Align2::CENTER_CENTER,
                                             group_remotes.len().to_string(),
                                             FontId::proportional(9.5),
-                                            Color32::WHITE,
+                                            pal.primary_fg,
                                         );
                                         if mem_resp
                                             .on_hover_cursor(CursorIcon::PointingHand)
@@ -8170,7 +8203,7 @@ impl ZaloGuiApp {
                                             let btn = egui::Button::new(
                                                 RichText::new("Mời gọi")
                                                     .size(11.5)
-                                                    .color(Color32::WHITE),
+                                                    .color(pal.primary_fg),
                                             )
                                             .fill(pal.primary)
                                             .rounding(Rounding::same(5.0));
@@ -8357,7 +8390,9 @@ impl ZaloGuiApp {
                                     } else {
                                         format!("call_remote_video_{}", global_idx - 1)
                                     };
-                                    let (ref p_name, ref p_ava) = page_remotes[idx];
+                                    let Some((p_name, p_ava)) = page_remotes.get(idx) else {
+                                        continue;
+                                    };
                                     let show_tex = (!is_self_tile || call.cam_enabled)
                                         && self.sticker_textures.contains_key(&tex_key);
                                     let has_vid = if show_tex {
@@ -10995,13 +11030,13 @@ impl ZaloGuiApp {
                     painter.circle_stroke(
                         center_btn_r.center(),
                         34.0,
-                        Stroke::new(1.5_f32, Color32::WHITE),
+                        Stroke::new(1.5_f32, if is_hovered { pal.primary_fg } else { Color32::WHITE }),
                     );
                     draw_icon_play(
                         &painter,
                         center_btn_r.center() + Vec2::new(3.0, 0.0),
                         28.0,
-                        Color32::WHITE,
+                        if is_hovered { pal.primary_fg } else { Color32::WHITE },
                     );
 
                     let hint_pos = center_btn_r.center() + Vec2::new(0.0, 48.0);
@@ -13047,7 +13082,7 @@ impl ZaloGuiApp {
                             let all_b = egui::Button::new(
                                 RichText::new("Xem Nhật ký tất cả mọi người")
                                     .size(12.5)
-                                    .color(Color32::WHITE)
+                                    .color(pal.primary_fg)
                                     .strong(),
                             )
                             .fill(pal.primary)

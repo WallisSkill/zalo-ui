@@ -108,12 +108,18 @@ pub fn send_mobile_wakeup(sync_id: &str) -> bool {
 
 /// Emit `SYNC_MESSAGE.REQUEST` (`cmd 590`, `subCmd 0`) over the live WebSocket.
 pub fn send_sync_message_ws_request(payload: &Value) -> bool {
+    send_sync_message_ws_request_with_id(payload).is_some()
+}
+
+/// Same as [`send_sync_message_ws_request`] but returns the `reqId` used, so the caller
+/// can wait for the matching server ack (`history_sync::wait_sync_ws_ack`).
+pub fn send_sync_message_ws_request_with_id(payload: &Value) -> Option<String> {
     let req_id = format!("req_590_{}", now_ms());
     let body = json!({
         "reqId": req_id,
         "data": payload
     });
-    send_ws_frame(CMD_SYNC_REQUEST, 0, 1, Some(&body))
+    send_ws_frame(CMD_SYNC_REQUEST, 0, 1, Some(&body)).then_some(req_id)
 }
 
 /// Mã lý do giải phóng phiên Sync V2 (`cmd 591`, `app.asar` `DisposeReason` enum).
@@ -127,6 +133,13 @@ pub const SYNC_DISPOSE_OUTDATED: u8 = 3;
 /// Lưu ý: `reason` trên wire BẮT BUỘC là số nguyên `0..=3` (`UserCancel=0`, `SyncSuccess=1`,
 /// `Error=2`, `OutDated=3`), gửi chuỗi sẽ bị server từ chối khiến Zalo Mobile treo "Đang đồng bộ tin nhắn...".
 pub fn send_sync_ack_delete(sync_id: &str, reason: u8) -> bool {
+    send_sync_ack_delete_with_id(sync_id, reason).is_some()
+}
+
+/// Same as [`send_sync_ack_delete`] but returns the `reqId` used. Prefer
+/// `history_sync::dispose_sync_v2_session`, which serializes `cmd 591` frames and waits
+/// for each ack: frames sent back to back are only partially acked by the server (#222).
+pub fn send_sync_ack_delete_with_id(sync_id: &str, reason: u8) -> Option<String> {
     let req_id = format!("req_591_{}", now_ms());
     let body = json!({
         "reqId": req_id,
@@ -138,10 +151,10 @@ pub fn send_sync_ack_delete(sync_id: &str, reason: u8) -> bool {
     });
     let ok = send_ws_frame(CMD_SYNC_ACK_DELETE, 0, 1, Some(&body));
     crate::logger::log_sync(&format!(
-        "591 gửi: sync={} reason={} ws_591={ok}",
+        "591 gửi: sync={} reason={} req={req_id} ws_591={ok}",
         sync_id, reason
     ));
-    ok
+    ok.then_some(req_id)
 }
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36";
@@ -760,6 +773,7 @@ async fn run_once(
                     || cmd == CMD_SYNC_MOBILE_WAKE_UP
                 {
                     crate::logger::log_sync(&format!("WS về cmd={cmd}: {}", payload.to_string().chars().take(400).collect::<String>()));
+                    crate::history_sync::record_sync_ws_ack(cmd, &payload);
                 }
                 if tx.send(WsEvent { cmd, sub_cmd, version, payload }).is_err() {
                     return Ok("receiver dropped".into());

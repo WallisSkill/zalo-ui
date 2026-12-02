@@ -239,6 +239,13 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        // Selectable labels sense click+drag, so egui hands a click on any label to the label
+        // instead of the clickable row/card painted under it: rows only reacted when clicked
+        // on blank space (#218). Message text re-enables selection locally in
+        // `render_chat_markdown_block_opts`. Checked per frame because theme switches reset style.
+        if ctx.style().interaction.selectable_labels {
+            ctx.style_mut(|s| s.interaction.selectable_labels = false);
+        }
         // Responsive breakpoints based on live viewport width
         let screen_rect = ctx.screen_rect();
         let screen_w = screen_rect.width();
@@ -1320,7 +1327,7 @@ impl ZaloGuiApp {
                                     let btn = egui::Button::new(
                                         RichText::new("Tìm SĐT")
                                             .size(11.5)
-                                            .color(Color32::WHITE)
+                                            .color(pal.primary_fg)
                                             .strong(),
                                     )
                                     .fill(pal.primary)
@@ -1592,11 +1599,13 @@ impl ZaloGuiApp {
                                 || t.presentation.hidden;
                             let cur_label = self.settings.thread_labels.get(&t.id).cloned();
                             let row_height = if sidebar_is_rail { 50.0 } else { 58.0 };
-                            let (alloc_rect, row_resp) = ui.allocate_exact_size(
+                            let (alloc_rect, alloc_resp) = ui.allocate_exact_size(
                                 Vec2::new(row_target_w, row_height),
-                                Sense::click(),
+                                Sense::hover(),
                             );
                             let row_rect = alloc_rect.translate(Vec2::new(4.0, 0.0));
+                            // Hit-test the painted (shifted) row, not the raw allocation (#218).
+                            let row_resp = ui.interact(row_rect, alloc_resp.id, Sense::click());
                             // Space is still allocated so the scrollbar is right, but off-screen rows
                             // skip painting, and with it the avatar download/texture for every thread.
                             if !ui.is_rect_visible(row_rect) {
@@ -1950,7 +1959,7 @@ impl ZaloGuiApp {
                                         egui::Align2::CENTER_CENTER,
                                         badge_txt,
                                         FontId::proportional(10.2),
-                                        Color32::WHITE,
+                                        pal.primary_fg,
                                     );
                                 }
                                 // Separate reaction indicator (Zalo PC style).
@@ -2428,9 +2437,9 @@ impl ZaloGuiApp {
                         if self.unread_counts.remove(&tid).is_some() {
                             let total_unread: usize = self.unread_counts.values().sum();
                             let title = if total_unread > 0 {
-                                format!("({total_unread}) ctdozlite")
+                                format!("({total_unread}) WiS Zalo")
                             } else {
-                                "ctdozlite".to_string()
+                                "WiS Zalo".to_string()
                             };
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                         }
@@ -2557,9 +2566,9 @@ impl ZaloGuiApp {
                             }
                             let total_unread: usize = self.unread_counts.values().sum();
                             let title = if total_unread > 0 {
-                                format!("({total_unread}) ctdozlite")
+                                format!("({total_unread}) WiS Zalo")
                             } else {
-                                "ctdozlite".to_string()
+                                "WiS Zalo".to_string()
                             };
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                             if let Some(tx) = WORKER_TX.get() {
@@ -3125,7 +3134,7 @@ impl ZaloGuiApp {
                                                     egui::Button::new(
                                                         RichText::new("Lưu")
                                                             .size(11.0)
-                                                            .color(Color32::WHITE),
+                                                            .color(pal.primary_fg),
                                                     )
                                                     .fill(pal.primary)
                                                     .rounding(Rounding::same(6.0)),
@@ -5192,7 +5201,7 @@ impl ZaloGuiApp {
                                                     ui.painter().circle_filled(
                                                         Pos2::new(knob_x, sw_r.center().y),
                                                         7.5,
-                                                        Color32::WHITE,
+                                                        if is_hidden { pal.primary_fg } else { Color32::WHITE },
                                                     );
                                                     if sw_resp
                                                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -6513,18 +6522,21 @@ impl ZaloGuiApp {
                                                 let pct = ((dl as f64 / tot as f64) * 100.0)
                                                     .clamp(0.0, 100.0);
                                                 format!(
-                                                    "⏳ Đang tải bản cập nhật v{} từ GitHub ({pct:.0}%)…",
+                                                    "{} Đang tải bản cập nhật v{} từ GitHub ({pct:.0}%)…",
+                                                    lucide::DOWNLOAD,
                                                     upd.latest_version
                                                 )
                                             } else {
                                                 format!(
-                                                    "⏳ Đang tải bản cập nhật v{} từ GitHub…",
+                                                    "{} Đang tải bản cập nhật v{} từ GitHub…",
+                                                    lucide::DOWNLOAD,
                                                     upd.latest_version
                                                 )
                                             }
                                         } else {
                                             format!(
-                                                "🚀 Đã có bản cập nhật mới ctdozlite v{} trên GitHub Releases!",
+                                                "{} Đã có bản cập nhật mới WiS Zalo v{} trên GitHub Releases!",
+                                                lucide::SPARKLES,
                                                 upd.latest_version
                                             )
                                         };
@@ -6563,7 +6575,8 @@ impl ZaloGuiApp {
                                                             .add(
                                                                 egui::Button::new(
                                                                     RichText::new(format!(
-                                                                        "⬇ Cập nhật v{}",
+                                                                        "{} Cập nhật v{}",
+                                                                        lucide::DOWNLOAD,
                                                                         upd.latest_version
                                                                     ))
                                                                     .size(11.5)
@@ -8270,8 +8283,14 @@ impl ZaloGuiApp {
                         }
                     }
                     // 3c. Pending attachment strip (`Ctrl+V` / `Shift+Insert`, drag-and-drop, pickers)
-                    if is_clipboard_paste_triggered(ctx) && self.paste_clipboard_attachments(ctx) {
-                        // Swallow the text Paste event so the composer does not also receive a file path.
+                    let pasted_attachment = is_clipboard_paste_triggered(ctx)
+                        && self.paste_clipboard_attachments(ctx);
+                    if pasted_attachment {
+                        super::messages::mark_clipboard_attachment_pasted();
+                    }
+                    if pasted_attachment || super::messages::clipboard_attachment_paste_recent() {
+                        // Swallow the text Paste event (also the echo one a frame later, #220)
+                        // so the composer does not also receive a file path.
                         ctx.input_mut(|i| {
                             i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
                         });
@@ -8760,7 +8779,7 @@ impl ZaloGuiApp {
                                     pal.bg_input
                                 };
                                 let hd_text_col = if hd_active {
-                                    Color32::WHITE
+                                    pal.primary_fg
                                 } else {
                                     pal.text_secondary
                                 };
@@ -9118,12 +9137,13 @@ impl ZaloGuiApp {
                                                         self.schedule_modal_open = true;
                                                     }
                                                     let send_bg = if !can_send {
-                                                        pal.primary.linear_multiply(0.42)
+                                                        pal.bg_hover
                                                     } else if send_resp.hovered() {
                                                         pal.primary_hover
                                                     } else {
                                                         pal.primary
                                                     };
+                                                    let send_fg = if can_send { pal.primary_fg } else { pal.text_muted };
                                                     ui.painter().rect_filled(
                                                         send_rect,
                                                         Rounding::same(16.0),
@@ -9138,7 +9158,7 @@ impl ZaloGuiApp {
                                                             egui::Align2::LEFT_CENTER,
                                                             "Gửi",
                                                             FontId::proportional(13.0),
-                                                            Color32::WHITE,
+                                                            send_fg,
                                                         );
                                                         draw_icon_send(
                                                             ui.painter(),
@@ -9147,14 +9167,14 @@ impl ZaloGuiApp {
                                                                 send_rect.center().y,
                                                             ),
                                                             13.5,
-                                                            Color32::WHITE,
+                                                            send_fg,
                                                         );
                                                     } else {
                                                         draw_icon_send(
                                                             ui.painter(),
                                                             send_rect.center(),
                                                             15.5,
-                                                            Color32::WHITE,
+                                                            send_fg,
                                                         );
                                                     }
                                                     send_clicked = send_resp
@@ -10702,7 +10722,7 @@ impl ZaloGuiApp {
                                             egui::Align2::CENTER_CENTER,
                                             "@",
                                             FontId::proportional(12.0),
-                                            Color32::WHITE,
+                                            pal.primary_fg,
                                         );
                                     } else {
                                         paint_user_avatar(
@@ -11181,7 +11201,7 @@ impl ZaloGuiApp {
                                         egui::Button::new(
                                             RichText::new(jump_label)
                                                 .size(12.0)
-                                                .color(Color32::WHITE),
+                                                .color(pal.primary_fg),
                                         )
                                         .fill(pal.primary)
                                         .rounding(Rounding::same(6.0)),

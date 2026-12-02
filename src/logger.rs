@@ -149,6 +149,13 @@ pub fn log_error(context: &str, err: &str) {
 /// chẩn đoán đồng bộ điện thoại. Xoay file khi > 1MB.
 pub fn log_sync(msg: &str) {
     use std::io::Write;
+    // Many tasks log concurrently (socket loop, control handlers, the sync driver).
+    // `writeln!` on an unbuffered `File` issues several `write` calls per line, so lines
+    // interleaved (#236). Build the whole line first and write it once under a lock.
+    static SYNC_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let now = crate::login::unix_now();
+    let line = format_sync_log_line(now, msg);
+    let _guard = SYNC_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let candidates: [std::path::PathBuf; 2] = [
         std::path::PathBuf::from("sync_debug.log"),
         std::env::temp_dir().join("ctdozlite_sync_debug.log"),
@@ -158,18 +165,25 @@ pub fn log_sync(msg: &str) {
             let _ = std::fs::remove_file(path);
         }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let now = crate::login::unix_now();
-            let _ = writeln!(
-                f,
-                "[{:02}:{:02}:{:02}] {}",
-                (now / 3600) % 24,
-                (now / 60) % 60,
-                now % 60,
-                msg.chars().take(500).collect::<String>()
-            );
+            let _ = f.write_all(line.as_bytes());
             return;
         }
     }
+}
+
+/// One complete `sync_debug.log` line (timestamp, message capped at 500 chars, newline).
+fn format_sync_log_line(now: i64, msg: &str) -> String {
+    let body: String = msg
+        .chars()
+        .take(500)
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    format!(
+        "[{:02}:{:02}:{:02}] {body}\n",
+        (now / 3600) % 24,
+        (now / 60) % 60,
+        now % 60,
+    )
 }
 
 pub fn get_entries() -> Vec<LogEntry> {
@@ -261,4 +275,16 @@ pub fn scan_logs() -> Vec<ScanFinding> {
     }
 
     findings
+}
+
+#[cfg(test)]
+mod sync_log_tests {
+    #[test]
+    fn sync_log_line_is_single_terminated_line() {
+        let line = super::format_sync_log_line(3600 + 61, "a\nb\rc");
+        assert_eq!(line, "[01:01:01] a b c\n");
+        let long = super::format_sync_log_line(0, &"x".repeat(800));
+        assert_eq!(long.matches('\n').count(), 1);
+        assert_eq!(long.len(), "[00:00:00] ".len() + 500 + 1);
+    }
 }

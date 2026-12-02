@@ -1,4 +1,14 @@
-# ctdozlite
+<p align="center"><img src="docs/assets/wis-zalo-icon-512.png" width="128" alt="WiS Zalo"></p>
+
+# WiS Zalo
+
+Client Zalo Desktop thuần **Rust**, bản tuỳ biến của WiS dựa trên [ctdozlite](https://github.com/ctdoteam1110/ctdozlite) (MIT OR Apache-2.0): đổi thương hiệu, thêm màn hình khởi động và sửa các lỗi còn tồn đọng (đồng bộ tin nhắn, gọi thoại/video, RAM, an toàn dữ liệu, giao diện). Xem [CHANGELOG](CHANGELOG.md).
+
+Build: `cargo build --release --bin wiszalo` → `target/release/wiszalo.exe`. Đóng gói Windows: `packaging/package-local.ps1`.
+
+---
+
+## Dự án gốc: ctdozlite
 
 **[Tiếng Việt](README.md)** · **[English](docs/i18n/README_EN.md)** · **[한국어](docs/i18n/README_KO.md)** · **[日本語](docs/i18n/README_JA.md)** · **[简体中文](docs/i18n/README_ZH.md)**
 

@@ -1,16 +1,16 @@
-#define MyAppName "ctdozlite"
+#define MyAppName "WiS Zalo"
 ; Sentinel default: CI injects the real version from Cargo.toml at build time via
 ;   iscc /DMyAppVersion=<version> packaging/windows/installer.iss
 ; A local build without that flag intentionally gets 0.0.0 instead of a stale version.
 #ifndef MyAppVersion
 #define MyAppVersion "0.0.0"
 #endif
-#define MyAppPublisher "ctdoteam1110"
+#define MyAppPublisher "WiS"
 #define MyAppURL "https://github.com/ctdoteam1110/ctdozlite"
-#define MyAppExeName "ctdozlite.exe"
+#define MyAppExeName "wiszalo.exe"
 
 [Setup]
-AppId={{8F4E2D1A-9C3B-4E7F-A6D5-1B2C3D4E5F60}
+AppId={{C49C566F-1C1A-4720-86B1-AFC796E03DBD}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
@@ -23,7 +23,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..\dist
-OutputBaseFilename=ctdozlite-setup-windows-x86_64
+OutputBaseFilename=wiszalo-setup-windows-x86_64
 SetupIconFile=..\..\src\assets\app_icon.ico
 ; Use standard ZIP/DEFLATE non-solid packaging instead of solid LZMA2 streams and
 ; embed complete PE VersionInfo metadata so unsigned Inno Setup installers do not
@@ -33,11 +33,11 @@ SolidCompression=no
 SignedUninstaller=no
 VersionInfoVersion={#MyAppVersion}.0
 VersionInfoCompany={#MyAppPublisher}
-VersionInfoDescription=ctdozlite Native Desktop Client Installer
+VersionInfoDescription=WiS Zalo Desktop Client Installer
 VersionInfoTextVersion={#MyAppVersion}
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}.0
-VersionInfoCopyright=Copyright (C) 2026 ctdoteam1110 (MIT OR Apache-2.0)
+VersionInfoCopyright=Copyright (C) 2026 WiS; based on ctdozlite by ctdoteam1110 (MIT OR Apache-2.0)
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

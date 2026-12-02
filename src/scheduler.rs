@@ -76,8 +76,29 @@ pub fn init_scheduler_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_sched_status_deliver
             ON scheduled_messages(status, deliver_at);",
     )?;
+    // Additive, idempotent column (#234): when a row entered `'sending'`. The table
+    // lives in the account history DB whose `user_version` belongs to `store.rs`,
+    // so detect the column instead of bumping the shared schema version.
+    let has_sending_col = conn
+        .prepare("SELECT 1 FROM pragma_table_info('scheduled_messages') WHERE name = 'sending_started_at'")?
+        .exists([])?;
+    if !has_sending_col {
+        conn.execute_batch(
+            "ALTER TABLE scheduled_messages ADD COLUMN sending_started_at INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     Ok(())
 }
+
+/// A row stuck in `'sending'` longer than this (seconds) is considered abandoned (#234).
+///
+/// One scheduled send is a single HTTP request; ten minutes is far beyond any
+/// legitimate in-flight window, so reaching it means the marker write was lost.
+pub const STALE_SENDING_SECS: i64 = 10 * 60;
+
+/// Error text shown on rows recovered from an interrupted send (#234).
+const INTERRUPTED_SEND_MSG: &str =
+    "Ứng dụng đã đóng đột ngột khi đang gửi — vui lòng kiểm tra và thử lại";
 
 /// Compute a target Unix timestamp (seconds) from a quick preset relative to `now_ts`.
 pub fn compute_preset_timestamp(now_ts: i64, preset: SchedulePreset) -> i64 {
@@ -427,6 +448,14 @@ pub fn claim_due_scheduled_messages(db_path: &str, now_ts: i64) -> Result<Vec<Sc
     let conn = open_scheduler_db(db_path)?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let res = (|| -> Result<Vec<ScheduledMessage>> {
+        // Rows abandoned in `'sending'` (lost marker write, crash) surface as failed
+        // instead of staying invisible forever. Never flipped back to pending: the
+        // message may already have reached Zalo, so the user decides on a resend.
+        conn.execute(
+            "UPDATE scheduled_messages SET status = 'failed', error_msg = ?1
+             WHERE status = 'sending' AND sending_started_at <= ?2",
+            params![INTERRUPTED_SEND_MSG, now_ts - STALE_SENDING_SECS],
+        )?;
         let mut stmt = conn.prepare(
             "SELECT id, thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg
              FROM scheduled_messages
@@ -440,8 +469,8 @@ pub fn claim_due_scheduled_messages(db_path: &str, now_ts: i64) -> Result<Vec<Sc
         }
         for item in &due {
             conn.execute(
-                "UPDATE scheduled_messages SET status = 'sending' WHERE id = ?1",
-                params![item.id],
+                "UPDATE scheduled_messages SET status = 'sending', sending_started_at = ?2 WHERE id = ?1",
+                params![item.id, now_ts],
             )?;
         }
         Ok(due)
@@ -477,11 +506,14 @@ pub fn mark_scheduled_failed(db_path: &str, id: i64, err: &str) -> Result<()> {
 
 /// Transition any stale `'sending'` rows left behind by an abrupt process exit to `'failed'`
 /// so they become visible and editable/retryable instead of being silently re-sent.
+///
+/// Call once per account DB at worker startup, before the first claim: no send
+/// from this process can be in flight yet, so every `'sending'` row is orphaned.
 pub fn recover_stale_sending_messages(db_path: &str) -> Result<usize> {
     let conn = open_scheduler_db(db_path)?;
     let updated = conn.execute(
         "UPDATE scheduled_messages SET status = 'failed', error_msg = ?1 WHERE status = 'sending'",
-        params!["Ứng dụng đã đóng đột ngột khi đang gửi — vui lòng kiểm tra và thử lại"],
+        params![INTERRUPTED_SEND_MSG],
     )?;
     Ok(updated)
 }
