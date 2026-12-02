@@ -437,15 +437,17 @@ pub(super) async fn handle_mobile_sync_controls(
                     "sync v2 error: sync={sync_id} err={err} last={is_last} msg={message}"
                 ));
                 let total = crate::history_sync::sync_v2_imported_count();
-                let note = if !is_last {
-                    // Cảnh báo cục bộ 1 phân vùng (vd OA `errorCode: 502`, `isLast: 0`):
-                    // không đặt chữ "Lỗi" để tiến trình đồng bộ tiếp tục chờ các batch thật phía sau.
+                // `502` is a per-partition skip (e.g. an OA/unavailable conversation). The phone
+                // can flag it `isLast=1` and still upload the real batches right after, so it
+                // must never end the session; the sync loop finishes once batches go quiet.
+                let partition_skip = err == 502;
+                if is_last && (partition_skip || total > 0) {
+                    crate::history_sync::mark_sync_v2_last_seen();
+                }
+                let note = if !is_last || partition_skip || total > 0 {
+                    // Không đặt chữ "Lỗi"/"thành công" để tiến trình tiếp tục chờ batch thật phía sau.
                     format!(
                         "⏳ Điện thoại bỏ qua 1 phân vùng (mã {err}) — đang tiếp tục nhận các gói tin còn lại…"
-                    )
-                } else if total > 0 {
-                    format!(
-                        "🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!"
                     )
                 } else {
                     format!("⚠️ Lỗi đồng bộ từ điện thoại (mã {err}): {message}")

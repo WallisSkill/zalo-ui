@@ -69,14 +69,56 @@ def render(size: int = SS) -> Image.Image:
     return img
 
 
+def bmp_dib(img: Image.Image) -> bytes:
+    """32-bit BGRA DIB (BITMAPINFOHEADER + bottom-up pixels + AND mask) for an ICO entry.
+
+    Windows decodes these in every code path (taskbar, Explorer, Task Manager, LoadIcon);
+    PNG-compressed entries below 256 px are not reliably decoded from PE resources.
+    """
+    import struct
+
+    w, h = img.size
+    px = img.convert("RGBA").load()
+    header = struct.pack("<IiiHHIIiiII", 40, w, h * 2, 1, 32, 0, 0, 0, 0, 0, 0)
+    rows = bytearray()
+    for y in range(h - 1, -1, -1):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            rows += bytes((b, g, r, a))
+    mask_stride = ((w + 31) // 32) * 4
+    mask = bytes(mask_stride * h)  # alpha channel carries transparency
+    return header + bytes(rows) + mask
+
+
+def write_ico(path: Path, big: Image.Image, sizes: list[int]) -> None:
+    import io
+    import struct
+
+    blobs = []
+    for s in sizes:
+        im = big.resize((s, s), Image.LANCZOS)
+        if s >= 256:
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+            blobs.append((s, buf.getvalue()))
+        else:
+            blobs.append((s, bmp_dib(im)))
+    out = bytearray(struct.pack("<HHH", 0, 1, len(blobs)))
+    offset = 6 + 16 * len(blobs)
+    for s, data in blobs:
+        dim = 0 if s >= 256 else s
+        out += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset)
+        offset += len(data)
+    for _, data in blobs:
+        out += data
+    path.write_bytes(bytes(out))
+
+
 def main() -> int:
     big = render()
     png = big.resize((256, 256), Image.LANCZOS)
     png.save(ASSETS / "app_icon.png")
-    big.resize((256, 256), Image.LANCZOS).save(
-        ASSETS / "app_icon.ico",
-        sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
-    )
+    write_ico(ASSETS / "app_icon.ico", big, [16, 20, 24, 32, 40, 48, 64, 128, 256])
     big.resize((512, 512), Image.LANCZOS).save(ROOT / "docs" / "assets" / "wis-zalo-icon-512.png")
     print("wrote", ASSETS / "app_icon.png", ASSETS / "app_icon.ico")
     return 0

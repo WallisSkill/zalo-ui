@@ -405,6 +405,9 @@ const V2_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const V2_MAX_PARTITIONS_PER_SESSION: usize = 30;
 /// Wait for the server to ack a follow-up 590 before giving up on the remaining chunks.
 const V2_NEXT_CHUNK_START_WAIT: Duration = Duration::from_secs(10);
+/// A V2 session only counts as finished after this long without a new batch or status: the
+/// phone may flag `isLast` (or a partition error) before its real uploads arrive.
+const V2_FINISH_QUIET: Duration = Duration::from_secs(6);
 
 /// Split partitions into per-session chunks, newest conversations first (input order).
 fn sync_v2_partition_chunks(partitions: &[String]) -> Vec<Vec<String>> {
@@ -511,6 +514,47 @@ async fn start_sync_v2_session(s: &Session, partitions: &[String]) -> V2Start {
             V2Start::LocalError(e.to_string())
         }
     }
+}
+
+/// Resolve Sync V2 noised sender ids stored for group messages to real uids and names, and
+/// remember the mapping so later imports resolve senders directly. Returns rows updated.
+pub(crate) async fn resolve_noised_group_senders(s: &Session, uin: &str) -> Result<usize> {
+    let db_path = crate::store::db_path_for_account(uin);
+    let groups: Vec<String> = {
+        let store = crate::store::MessageStore::open(&db_path)?;
+        store
+            .noised_sender_threads()?
+            .into_iter()
+            .filter(|t| t.bytes().all(|b| b.is_ascii_digit()))
+            .collect()
+    };
+    if groups.is_empty() {
+        return Ok(0);
+    }
+    let resolved = chat::resolve_group_member_global_ids(s, &groups).await;
+    crate::logger::log_sync(&format!(
+        "người gửi nhóm: {} nhóm có id mã hoá, tra được {} thành viên",
+        groups.len(),
+        resolved.len()
+    ));
+    if resolved.is_empty() {
+        return Ok(0);
+    }
+    let entries: Vec<(String, String, bool)> = resolved
+        .iter()
+        .map(|(gid, (uid, _))| (gid.clone(), uid.clone(), false))
+        .collect();
+    record_sync_v2_partition_map(&entries);
+    let map: Vec<(String, String, String)> = resolved
+        .into_iter()
+        .map(|(gid, (uid, name))| (gid, uid, name))
+        .collect();
+    let db = db_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<usize> {
+        let mut store = crate::store::MessageStore::open(&db)?;
+        store.remap_sender_ids(&map)
+    })
+    .await?
 }
 
 /// Append the context that explains a phone-sync failure: a missing phone-issued `temp_key`
@@ -810,6 +854,7 @@ where
             // Any new batch or status change counts as progress and extends the idle timeout,
             // so a large transfer is not aborted with `cmd 591` while still arriving.
             let mut last_activity = (sync_v2_imported_count(), last_mobile_sync_status());
+            let mut last_activity_at = std::time::Instant::now();
             let mut v2_meta_retry_used = false;
             let mut ok = false;
             while std::time::Instant::now() < finish_deadline.min(hard_deadline) {
@@ -819,9 +864,12 @@ where
                 let activity = (sync_v2_imported_count(), last_mobile_sync_status());
                 if activity != last_activity {
                     last_activity = activity;
+                    last_activity_at = std::time::Instant::now();
                     finish_deadline = std::time::Instant::now() + PHONE_TRANSFER_IDLE_TIMEOUT;
                 }
-                let v2_done = v2_sync_id.is_some()
+                let quiet = last_activity_at.elapsed() >= V2_FINISH_QUIET;
+                let v2_done = quiet
+                    && v2_sync_id.is_some()
                     && is_sync_v2_last_seen()
                     && sync_v2_inflight_count() == 0
                     && v2_sync_id
@@ -859,6 +907,7 @@ where
                             v2_sync_id = Some(next);
                             finish_deadline = std::time::Instant::now() + PHONE_TRANSFER_IDLE_TIMEOUT;
                             last_activity = (sync_v2_imported_count(), last_mobile_sync_status());
+                            last_activity_at = std::time::Instant::now();
                             continue;
                         }
                         Ok(V2Start::Sent { sync_id: next, acked: false }) => {
@@ -952,8 +1001,10 @@ where
                     }
                 }
                 let more_v2_chunks = v2_sync_id.is_some() && v2_chunk_idx + 1 < v2_chunks.len();
+                // A V2 "success" status only ends the wait once batches have gone quiet.
+                let v2_still_busy = v2_sync_id.is_some() && !quiet;
                 if let Some(st) = last_mobile_sync_status().as_deref() {
-                    if st.contains("thành công") && !more_v2_chunks {
+                    if st.contains("thành công") && !more_v2_chunks && !v2_still_busy {
                         ok = true;
                         on_progress(0.95, st.to_string());
                         if v2_sync_id.is_some() {
@@ -1030,6 +1081,17 @@ where
             set_last_phone_sync_error(Some(composed));
         }
     }
+    // Phase 1a: turn noised group-sender ids from Sync V2 into real uids + names, for this
+    // import and for rows stored by earlier syncs ("người gửi hiện mã").
+    if send_phone_prompt && !PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+        on_progress(0.17, "👥 Đang nhận diện người gửi trong các nhóm…".to_string());
+        match resolve_noised_group_senders(s, &uin).await {
+            Ok(0) => {}
+            Ok(n) => crate::logger::log_sync(&format!("đã nhận diện người gửi cho {n} tin nhắn nhóm")),
+            Err(e) => crate::logger::log_sync(&format!("nhận diện người gửi nhóm lỗi: {e}")),
+        }
+    }
+
     // Phase 1b: Synchronize pinned conversations from server (/api/pinconvers/list, #87)
     on_progress(
         0.18,
@@ -3649,7 +3711,7 @@ pub(crate) async fn import_sync_v2_messages_inner(
             );
             if sm.raw_json.contains("oa_card") {
                 part_oa_cards += 1;
-            } else if sm.raw_json.is_empty() && (mt_num != 0 || att_len > 0) {
+            } else if sm.raw_json.is_empty() && sm.text.trim().is_empty() && (mt_num != 0 || att_len > 0) {
                 crate::logger::log_sync(&format!(
                     "v2_empty_raw tid={} mid={} mt={} clen={} atts={} {}",
                     thread_id, sm.msg_id, mt_num, content_len, att_len, att0_diag

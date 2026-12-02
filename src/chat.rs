@@ -12092,6 +12092,100 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
     partitions
 }
 
+/// Map phone-side noised sender ids (`profile.globalId`) of group members back to real uids.
+///
+/// Sync V2 sends every sender as a global noised id. Only ids already known locally used to
+/// resolve, so most group senders were stored as codes like `B9LSIHH9...` with no name.
+/// Zalo PC derives the same mapping from `getprofiles/v2` (`profile.globalId`, see
+/// [`resolve_thread_partitions`]); here it is applied to the members (`getmg-v2`
+/// `memVerList`) of the given groups. Returns `globalId -> (uid, display name)`.
+pub async fn resolve_group_member_global_ids(
+    s: &Session,
+    group_ids: &[String],
+) -> std::collections::HashMap<String, (String, String)> {
+    let mut out = std::collections::HashMap::new();
+    if s.login.is_none() || group_ids.is_empty() {
+        return out;
+    }
+    let mut uids: Vec<String> = Vec::new();
+    for chunk in group_ids.chunks(20) {
+        let Ok((info_map, _)) = fetch_group_profiles(s, chunk).await else {
+            continue;
+        };
+        for info in info_map.values() {
+            let mut push = |id: &str| {
+                let uid = id.split('_').next().unwrap_or("").trim();
+                if !uid.is_empty()
+                    && uid.bytes().all(|b| b.is_ascii_digit())
+                    && !uids.iter().any(|x| x == uid)
+                {
+                    uids.push(uid.to_string());
+                }
+            };
+            if let Some(arr) = info.get("memVerList").and_then(Value::as_array) {
+                arr.iter().filter_map(Value::as_str).for_each(&mut push);
+            }
+            if let Some(map) = info.get("memberVerMap").and_then(Value::as_object) {
+                map.keys().for_each(|k| push(k));
+            }
+            if let Some(admins) = info.get("adminIds").and_then(Value::as_array) {
+                admins.iter().filter_map(Value::as_str).for_each(&mut push);
+            }
+            if let Some(c) = pick_str(info, &["creatorId"]) {
+                push(&c);
+            }
+        }
+    }
+    let extract_gid = |v: &Value| -> Option<String> {
+        v.get("globalId")
+            .and_then(|g| {
+                g.as_str()
+                    .map(|x| x.trim().to_string())
+                    .or_else(|| g.as_u64().map(|n| n.to_string()))
+            })
+            .filter(|id| !id.is_empty() && id != "0" && id != "-1")
+    };
+    for chunk in uids.chunks(40) {
+        let pversion_map: Vec<String> = chunk.iter().map(|u| format!("{u}_0")).collect();
+        let body = json!({
+            "phonebook_version": 0,
+            "friend_pversion_map": pversion_map,
+            "avatar_size": 120,
+            "language": "vi",
+            "show_online_status": 0,
+            "imei": s.imei,
+        });
+        let Ok(enc) = s.encoded_params(&body) else {
+            continue;
+        };
+        let url = format!(
+            "{}/api/social/friend/getprofiles/v2?{}",
+            s.domains.profile,
+            s.common_params()
+        );
+        let Ok(resp) = s.post_form(&url, format!("params={enc}")).await else {
+            continue;
+        };
+        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+        let Some(profiles) = dec
+            .get("data")
+            .and_then(|d| d.get("changed_profiles").or(Some(d)))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        for (uid, pval) in profiles {
+            let clean_uid = uid.split('_').next().unwrap_or(uid).trim().to_string();
+            if let Some(gid) = extract_gid(pval) {
+                let name = pick_str(pval, &["displayName", "zaloName", "name", "display_name"])
+                    .unwrap_or_default();
+                out.insert(gid, (clean_uid, name));
+            }
+        }
+    }
+    out
+}
+
 /// Gửi `cmd 590` (SYNC_MESSAGE.REQUEST) SAU KHI user đã xác nhận trên điện
 /// thoại. Keys phải đã sinh bởi [`wake_phone_sync_v2`] (giữ trong RAM).
 pub fn send_sync_v2_request(s: &Session, sync_id: &str) -> Result<bool> {

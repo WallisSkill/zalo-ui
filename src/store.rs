@@ -1428,6 +1428,32 @@ impl MessageStore {
     /// Expiry tombstones (`[Tin nhắn đã biến mất]`, empty raw_json) MUST overwrite the
     /// original row — otherwise the sweep re-persists expiry every 2s tick and a
     /// restart restores the original content from the stale row (gui.rs:1908).
+    /// Distinct `(thread_id, sender_id)` pairs whose sender is still a Sync V2 noised id
+    /// (letters in an otherwise numeric id space).
+    pub fn noised_sender_threads(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT thread_id FROM messages WHERE sender_id GLOB '*[A-Z]*'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(std::result::Result::ok).collect())
+    }
+
+    /// Rewrite noised sender ids to real uids (and fill an empty sender name). Returns rows changed.
+    pub fn remap_sender_ids(&mut self, map: &[(String, String, String)]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE messages SET sender_id = ?2,                  sender_name = CASE WHEN sender_name IS NULL OR sender_name = '' THEN ?3 ELSE sender_name END                  WHERE sender_id = ?1",
+            )?;
+            for (noised, uid, name) in map {
+                changed += stmt.execute(rusqlite::params![noised, uid, name])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub fn upsert_message(&mut self, msg: &StoredMessage) -> Result<bool> {
         let trimmed = msg.text.trim();
         let is_tombstone =
